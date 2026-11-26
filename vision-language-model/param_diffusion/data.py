@@ -166,31 +166,62 @@ class FieldDataset(Dataset):
         return {"field": x, "params": self.params[i], "time": self.times[i]}
 
 
-def split(cases, val_cases=None, val_frac=0.1, val_every=5, seed=0):
-    """Return (train, val) as {case: frame selection} where a selection is 'all' or a held-out rule.
+ROLES = ("train", "val", "test")
 
-    With >= 2 cases: hold out whole cases (--val-cases, else a random val_frac of them).
-    With 1 case: hold out every val_every-th frame (tests interpolation in time only).
+
+def split(cases, val_cases=None, test_cases=None, val_frac=0.1, test_frac=0.1, frame_every=5, seed=0):
+    """Return {role: {case: frame selection}} for the roles train, val, and test.
+
+    A selection is 'all' or ('frames', every, role).
+    With >= 2 cases: whole cases are held out. --test-cases / --val-cases, otherwise a random
+      test_frac / val_frac of the cases (at least one each when the fraction is > 0).
+    With 1 case: frames are held out instead. Frame i with i % every == 0 is val and
+      i % every == every // 2 is test, so only interpolation in time is tested.
+    val selects best_model; test is never used during training.
     """
     names = list(cases)
     if len(names) == 1:
-        return {names[0]: ("every", val_every, False)}, {names[0]: ("every", val_every, True)}
-    if not val_cases:
-        rng = np.random.default_rng(seed)
-        k = max(1, int(round(val_frac * len(names))))
-        val_cases = sorted(rng.choice(names, size=k, replace=False).tolist())
-    unknown = [n for n in val_cases if n not in cases]
-    if unknown:
-        raise ValueError(f"unknown --val-cases {unknown}")
-    if len(val_cases) == len(names):
-        raise ValueError("every case is in the validation set")
-    return ({n: "all" for n in names if n not in val_cases}, {n: "all" for n in val_cases})
+        if frame_every < 3:
+            raise ValueError("--frame-every must be >= 3 to hold out val and test frames")
+        return {r: {names[0]: ("frames", frame_every, r)} for r in ROLES}
+    for given in (val_cases, test_cases):
+        unknown = [n for n in given or [] if n not in cases]
+        if unknown:
+            raise ValueError(f"unknown cases {unknown}")
+    if set(val_cases or []) & set(test_cases or []):
+        raise ValueError(f"cases in both val and test: {sorted(set(val_cases) & set(test_cases))}")
+    rng = np.random.default_rng(seed)
+    pool = [n for n in rng.permutation(names).tolist() if n not in (val_cases or []) and n not in (test_cases or [])]
+
+    def take(given, frac):
+        if given is not None:
+            return list(given)
+        k = max(1, int(round(frac * len(names)))) if frac > 0 else 0
+        out = pool[:k]
+        del pool[:k]
+        return out
+
+    test = take(test_cases, test_frac)
+    val = take(val_cases, val_frac)
+    if not pool:
+        raise ValueError(f"{len(names)} cases leave none for training with {len(val)} val and {len(test)} test; "
+                         "lower --val-frac / --test-frac or set --val-cases / --test-cases")
+    if not val:
+        raise ValueError("the validation set is empty; it selects best_model")
+    return {"train": {n: "all" for n in names if n in pool},
+            "val": {n: "all" for n in sorted(val)},
+            "test": {n: "all" for n in sorted(test)}}
 
 
 def select(sel, n_frames):
+    """Frame indices of a selection. The first and last frames are always training frames,
+    so held-out times stay inside the training time range."""
     if sel == "all":
         return list(range(n_frames))
-    _, every, held_out = sel
-    # Never hold out the first or last frame, so validation times stay inside the training range.
-    held = {i for i in range(1, n_frames - 1) if i % every == 0}
-    return sorted(held) if held_out else [i for i in range(n_frames) if i not in held]
+    _, every, role = sel
+    rule = {"val": lambda i: i % every == 0, "test": lambda i: i % every == every // 2}
+    held = {r: [i for i in range(1, n_frames - 1) if f(i)] for r, f in rule.items()}
+    if role in held:
+        return held[role]
+    out = set(held["val"]) | set(held["test"])
+    return [i for i in range(n_frames) if i not in out]

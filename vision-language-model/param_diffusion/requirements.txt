@@ -2,3 +2,7 @@ torch>=2.3
 diffusers>=0.31
 numpy
 matplotlib
+scipy             # validate_surrogate.py, explore_agent.py
+scikit-image      # step1 front metrics used by the pipeline
+pillow
+pydantic>=2,<3    # Qwen answers (validate_surrogate.py, explore_agent.py)

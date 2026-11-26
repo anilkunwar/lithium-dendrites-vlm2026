@@ -1,11 +1,11 @@
 """Generate images for given parameters and times; compare with the simulated JPGs when available.
 
 # parameters and times of a simulated case (all its frame times, or --times); metrics vs its JPGs
-python test.py --run runs/base --case ../data/case_001
-python test.py --run runs/base --case ../data/case_001 --times 10 50 95.323235 --num-samples 4
+python test.py --run runs/basev2 --case ../data/case_001
+python test.py --run runs/basev2 --case ../data/case_001 --times 10 50 95.323235 --num-samples 4
 
 # new parameters (JSON with the same keys as params.json), no reference
-python test.py --run runs/base --params my_params.json --times 0 20 40 60 80 100
+python test.py --run runs/basev2 --params my_params.json --times 0 20 40 60 80 100
 
 Outputs in --output (default <run>/test/<case or params file name>):
   images/<var>/<var>_t<time>_s<k>.png   generated images (lossless PNG, model resolution)
@@ -72,8 +72,9 @@ def main():
         times = args.times if args.times else ref_times[::args.every].tolist()
         with open(os.path.join(args.run, "split.json")) as f:
             split = json.load(f)
-        role = "train" if name in split["train"] else "val" if name in split["val"] else "unseen"
-        print(f"{name}: {role} case for this run")
+        roles = [r for r in ("train", "val", "test") if split.get(r, {}).get(name)]
+        print(f"{name}: {'/'.join(roles) or 'unseen'} case for this run"
+              + ("; use --times to pick held-out frames, or evaluate.py" if len(roles) > 1 else ""))
     else:
         if not args.times:
             raise SystemExit("--params needs --times")

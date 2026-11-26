@@ -15,11 +15,12 @@ relative to the frame. The model learns the images, not absolute field values.
 
 ```bash
 pip install -r requirements.txt
-python train.py --data ../data --output runs/base
-python plots.py runs/base
-python test.py --run runs/base --case ../data/case_002 --num-samples 4
-python test.py --run runs/base --params new_params.json --times 0 25 50 75 100
-# outputs: runs/base/test/<name>/images/<var>/<var>_t<time>_s<k>.png
+python train.py --data ../data --output runs/basev2
+python plots.py runs/basev2
+python evaluate.py --run runs/basev2                  # whole test set in one command
+python test.py --run runs/basev2 --case ../data/case_002 --num-samples 4
+python test.py --run runs/basev2 --params new_params.json --times 0 25 50 75 100
+# outputs: runs/basev2/test/<name>/images/<var>/<var>_t<time>_s<k>.png
 ```
 
 ## Training metrics (`runs/<name>`)
@@ -35,13 +36,62 @@ python test.py --run runs/base --params new_params.json --times 0 25 50 75 100
 - `training_curves.png` (redrawn after each evaluation) and `samples/step_*.png`.
 - `best_model/` (lowest `val_loss`), `final_model/`, and `checkpoints/last.pt` (`--resume`).
 
-## Validation split
+## Train / val / test split
 
-With ≥ 2 cases, whole cases are held out (`--val-cases`, otherwise a random `--val-frac`).
-This tests generalization to new parameters. With a single case, the parameters are constant:
-the model learns only the time dependence, and validation holds out every `--val-every`-th
-frame, which tests interpolation in time only.
+`split.json` lists the times of every case in each role:
+
+- **train**: used for training.
+- **val**: selects `best_model` (lowest `val_loss`), so its scores are slightly optimistic.
+- **test**: never used during training. Report final performance on this split.
+
+With ≥ 2 cases, whole cases are held out: `--test-cases` / `--val-cases`, otherwise a random
+`--test-frac` / `--val-frac` (default 10 % each, at least one case each). This tests
+generalization to new parameters. With a single case, the parameters are constant and the
+model learns only the time dependence. In that case, frames are held out instead: frame i with
+i % `--frame-every` == 0 is val, and i % n == n // 2 is test. The first and last frames are
+always training frames. This tests interpolation in time only.
+
+## Overall evaluation
+
+`evaluate.py` generates `--num-samples` images (default 4) for every (case, time) of a split
+and writes these files to `<run>/eval_<split>/`:
+
+- `summary.json`: mean, std, and median of each metric.
+- `per_case.csv` and `per_sample.csv`.
+- `metrics_vs_time.png` and `worst_cases.png`.
+
+It also reports two references:
+
+- **prev_frame** baseline: the previous simulated frame used as the prediction. The model
+  should clearly beat it.
+- **sample spread**: the RGB RMSE between samples of the same condition.
 
 A single sample is one draw from a stochastic model: with the noise term, the dendrite
 pattern of a simulation is not unique. Use `--num-samples` and compare statistics such as
 `front_err`, not just the pixel RMSE.
+
+## Validation and exploration with Qwen
+
+```bash
+python validate_surrogate.py --run runs/base --samples 8 --max-times 10 --sweep POT_LEFT
+python explore_agent.py --run runs/base --axes POT_LEFT Noise --goal-file ../goals/uniform_growth.json --t-eval 20000
+```
+
+`validate_surrogate.py` generates `--samples` images per (held-out case, frame time), decodes eta from the jet
+colors and compares step1's morphology metrics with the simulated JPGs. Code decides pass/fail: class agreement
+at the last time, error against the MOOSE seed-to-seed spread (needs cases that differ only in `seed`), interval
+coverage, `front_monotonic` (each time is generated independently, so the front can move back), and with `--sweep`
+the direction of a parameter's effect. It also reports param_diffusion's image metrics and the trusted fraction
+of each case's duration. Qwen (Ollama) then compares MOOSE and generated eta images, takes a blind test and drafts
+a verdict; its answers are checked against the metrics. Results: `<run>/validation/` (`report.md`,
+`summary.json`, `cases/`, `qwen/`); `--no-qwen` skips Qwen, `--qwen-only` reruns it on saved results.
+
+`explore_agent.py` lets Qwen plan experiments on the surrogate: grids, points, refinement near the fitted
+boundary, and `test_invariance` of parameter expressions. A point is a full parameter set: fixed parameters
+(training medians, or `--base-case`, plus `--set NAME=VALUE`), the explored axes, and the parameters the case
+generator derives from them (`interface_width_um`, `kappa`, `W`, `L1o`), recomputed as
+`phase-field-model/generate_moose_simulation_files.py` does; derived parameters and `seed` cannot be explored. The
+goal is checked at `--t-eval` (default: 25th percentile of the training cases' last times); onset times come
+from `--times`. Results: `<run>/explore/<stamp>_<axes>/` (`report.md`, `phase.png`, `session.json`,
+`moose_candidates.json`; with `--write-moose-inputs` also MOOSE `.i` files). Qwen's conclusions are drafts until
+the MOOSE candidates are run.

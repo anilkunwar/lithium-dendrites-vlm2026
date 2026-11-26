@@ -1,12 +1,13 @@
 """Train the (parameters, time) -> image diffusion model on the step0 JPGs.
 
-python train.py --data ../data --output runs/base
-python train.py --data ../data --output runs/base --resume          # continue from runs/base/checkpoints/last.pt
+python train.py --data ../data --output runs/basev2
+python train.py --data ../data --output runs/basev2 --resume          # continue from runs/basev2/checkpoints/last.pt
 python train.py --data ../data --output runs/s256 --size 256 --batch-size 8 --block-out-channels 64 128 256 256 512 \
     --attention-levels 0 0 0 1 1
 
 Outputs in --output:
-  config.json, normalizers.json, split.json   run setup (test.py reads these)
+  config.json, normalizers.json, split.json   run setup; split.json lists the train / val / test times
+                                              of every case (evaluate.py and test.py read these)
   metrics_train.csv    step, loss, lr, grad_norm (means over each --log-every interval)
   metrics_eval.csv     every --eval-every steps, EMA weights:
                          val_loss / train_loss_fixed  loss with fixed timesteps and noise (comparable over steps)
@@ -35,7 +36,7 @@ from diffusers import DDIMScheduler, DDPMScheduler
 from diffusers.optimization import get_cosine_schedule_with_warmup
 from torch.utils.data import DataLoader
 
-from data import VARIABLES, CondNormalizer, FieldDataset, decode, discover_cases, load_case, select, split
+from data import ROLES, VARIABLES, CondNormalizer, FieldDataset, decode, discover_cases, load_case, select, split
 from metrics import field_metrics, metric_names
 from model import ParamDiffusion, sample
 from plots import plot_comparison, plot_training
@@ -48,10 +49,12 @@ def parse_args():
     p.add_argument("--variables", nargs="+", default=list(VARIABLES), choices=VARIABLES,
                    help="image_files/<var> folders to learn; each adds 3 RGB channels")
     p.add_argument("--cases", nargs="*", help="use only these cases (default: all)")
-    p.add_argument("--val-cases", nargs="*", help="held-out cases (default: random --val-frac of the cases)")
+    p.add_argument("--val-cases", nargs="*", help="cases for validation (selects best_model); default: random --val-frac")
+    p.add_argument("--test-cases", nargs="*", help="cases never used in training; default: random --test-frac")
     p.add_argument("--val-frac", type=float, default=0.1)
-    p.add_argument("--val-every", type=int, default=5,
-                   help="with a single case: hold out every n-th frame instead of whole cases")
+    p.add_argument("--test-frac", type=float, default=0.1)
+    p.add_argument("--frame-every", type=int, default=5,
+                   help="with a single case: frames i %% n == 0 are val, i %% n == n // 2 are test")
     p.add_argument("--size", type=int, default=128, help="training resolution (JPGs are resized)")
     p.add_argument("--log-params", nargs="*", default=["ko", "Noise"],
                    help="parameters z-scored in log10 (sampled over decades)")
@@ -67,7 +70,7 @@ def parse_args():
     p.add_argument("--beta-schedule", default="squaredcos_cap_v2")
     p.add_argument("--prediction-type", choices=["epsilon", "v_prediction"], default="v_prediction")
     # optimization
-    p.add_argument("--output", default="runs/base")
+    p.add_argument("--output", default="runs/basev2")
     p.add_argument("--steps", type=int, default=60000)
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -93,7 +96,7 @@ def parse_args():
 def build_datasets(args, cond_norm=None):
     """cond_norm: saved normalizer to reuse (on --resume) instead of fitting a new one."""
     cases = discover_cases(args.data, args.cases, args.variables)
-    train_sel, val_sel = split(cases, args.val_cases, args.val_frac, args.val_every, args.seed)
+    sel = split(cases, args.val_cases, args.test_cases, args.val_frac, args.test_frac, args.frame_every, args.seed)
     print(f"{len(cases)} cases, variables {args.variables}, resolution {args.size}; reading JPGs ...", flush=True)
     loaded = {n: load_case(d, args.size, args.variables) for n, d in cases.items()}
 
@@ -104,9 +107,9 @@ def build_datasets(args, cond_norm=None):
             out.append((n, frames, times, params, select(s, len(times))))
         return out
 
-    train_items, val_items = items(train_sel), items(val_sel)
+    train_items, val_items = items(sel["train"]), items(sel["val"])
     names = list(train_items[0][3])
-    for n, _, _, p, _ in train_items + val_items:
+    for n, _, _, p, _ in train_items + val_items + items(sel["test"]):
         if set(p) != set(names):
             raise ValueError(f"{n}/params.json has keys {sorted(p)}, expected {sorted(names)}")
 
@@ -115,14 +118,12 @@ def build_datasets(args, cond_norm=None):
         cond_norm = CondNormalizer.fit([p for _, _, _, p, _ in train_items], train_times, args.log_params)
     train_ds = FieldDataset(train_items, cond_norm, flip=args.flip)
     val_ds = FieldDataset(val_items, cond_norm)
-    split_info = {
-        "train": {n: [float(t[j]) for j in i] for n, _, t, _, i in train_items},
-        "val": {n: [float(t[j]) for j in i] for n, _, t, _, i in val_items},
-    }
+    split_info = {r: {n: [float(t[j]) for j in i] for n, _, t, _, i in items(sel[r])} for r in ROLES}
     if len(cases) == 1:
         print("only one case: parameters are constant, the model learns the time dependence only; "
-              "validation holds out frames of the same case")
-    print(f"train {len(train_ds)} samples, val {len(val_ds)} samples")
+              "val and test hold out frames of the same case")
+    counts = {r: sum(len(v) for v in split_info[r].values()) for r in ROLES}
+    print("samples: " + ", ".join(f"{r} {counts[r]} ({len(split_info[r])} cases)" for r in ROLES))
     return train_ds, val_ds, cond_norm, split_info
 
 
