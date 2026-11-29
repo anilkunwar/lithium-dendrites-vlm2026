@@ -1,87 +1,65 @@
-# Dendrite analysis
+# Dataset preparation and morphology analysis
 
-The target output is a cross-case report: shared patterns, contrasts, parameter
-associations, and anomalies supported by numerical evidence and figures.
-Qwen synthesizes the ensemble; numerical code supplies the measurements.
+Run the commands below from `vision-language-model/`. The default paths expect simulation results and sampled JSON files in `../phase-field-model/MooseProject/results/` and `../phase-field-model/MooseProject/generated_inputs/`.
 
-```bash
-python -m pip install -r requirements.txt
-python plot_batch.py
-python synthesize_results.py
-python -m unittest discover -s tests
-```
-
-`plot_batch.py` discovers `data/*/npy_files`, prepares each case using its matching
-`.i` file, and writes PNG/SVG figures to `data/summary`:
-
-- `growth_trends`: displacement, speed, roughness, and phase fraction over time.
-- `case_comparison`: displacement ranking and growth versus roughness.
-- `data_quality`: concentration minima, negative values, and nonfinite values.
-- `parameter_associations`: exploratory correlations with sampled parameters.
-
-`case_summary.json` stores common-time measurements; `run.json` records the scope;
-`errors.json` lists excluded cases. Correlations require at least five valid pairs
-and varying values. They are descriptive, not causal or significance tests.
-Parameter values come from sampled `.json` files; executed `.i` values may be rounded.
+## Setup
 
 ```bash
-python plot_batch.py --data data --inputs ../phase-field-model/MooseProject/generated_inputs --time 200
+python -m pip install -r requirements.txt netCDF4
 ```
 
-Comparisons use the latest shared time by default, with linear interpolation and
-no extrapolation. Cases need matching domains, initial times, and physical scales.
-A large ensemble uses transparent trajectories; rankings show at most 20 cases.
-Only one converted case is currently available, so population conclusions are pending.
+`netCDF4` is needed to read Exodus files. MOOSE is required to produce simulations; Ollama and a compatible vision model are required only for step 2.
 
-## Cross-case synthesis
+## Step 0: convert simulation results
 
-`synthesize_results.py` sends ensemble distributions, representative extremes,
-parameter associations, and comparison figures to Qwen in one synthesis request.
-All cases contribute to distributions and eligible correlations. Representative
-rows are selected for context, not treated as the full dataset or as clusters.
-The request contains aggregate evidence rather than every raw frame.
-
-Outputs in `data/summary`:
-
-- `report.html`: standalone illustrated report with expandable evidence.
-- `synthesis.json`: cross-case findings, associations, anomalies, and follow-up checks.
-- `synthesis_evidence.json`: traceable numerical evidence used by Qwen.
-- `synthesis_status.json`: preparation, failure, or review status.
-- `synthesis_request.json` and `synthesis_response.raw.json`: experiment records.
-
-At least two converted cases are required. With one case, the script writes a
-pending report without calling Qwen. Use `--prepare-only` to inspect evidence before
-inference. The default model is `qwen3-vl:8b-instruct`; `--model` can override it.
-Unknown evidence references are rejected. Accepted references do not guarantee
-correct interpretation, so generated conclusions remain drafts for scientific review.
-Regenerate plots and synthesis after adding results. Historical synthesis files
-may remain after a failed run; always check the status and current HTML report.
-
-## Input and metrics
-
-Each `<time>.npy` must have shape `(H,W,3)` with channels `eta,c,pot` and increasing y
-along the first axis. Legacy channel order is assumed from step0, not independently
-verified. Mesh bounds come from the input file. Units remain simulation units.
-
-The default phase threshold is `eta >= 0.5`. Four-neighbor components touching the
-left boundary define the attached phase. Tip position is the largest attached x;
-roughness is the standard deviation of row front positions, not interface thickness.
-Speed uses actual time differences. Area fraction is a grid estimate, not FE integration.
-Use `--threshold` to check sensitivity. Missing frames and rounded timestamps cannot
-be recovered; interpolated fields may smooth small structures.
-
-## Optional Qwen analysis
+After simulations finish, run:
 
 ```bash
-python analyze_results.py prepare --case data/case_001 --input ../phase-field-model/MooseProject/generated_inputs/case_001.i
-python analyze_results.py analyze --case data/case_001 --model qwen3-vl:8b-instruct
+python step0_make_dataset_from_exodus.py
 ```
 
-Ollama must be running with the model installed. Prompts and reports use English.
-Each case's `analysis` directory contains metrics, evidence images, request records,
-and raw/validated JSON responses. Schema validation does not establish correctness.
-Earlier Qwen trials contained factual errors; historical responses are retained as
-experiment records and excluded from batch measurements. Repeated runs overwrite
-matching output names; archive results when comparing experiments.
+This script uses settings in its entry point rather than command-line arguments. By default it reads each case's Exodus files, writes images and 256 × 256 interpolated arrays to `data/<case>/`, and copies the matching parameter JSON to `params.json`. Adjust the paths, grid size, sampling interval, or image setting in the script as needed. It expects an `.e` file in each case directory; filter incomplete directories first.
 
-Dependencies cover analysis only; step0 also requires `netCDF4`.
+Alternatively, to process completed cases while simulations are running:
+
+```bash
+python step0_make_dataset_while_simulating.py --dry-run
+python step0_make_dataset_while_simulating.py
+```
+
+Use `--help` for paths, variable selection, sampling, and process detection. This alternative exports JPGs and parameter records; use the Exodus conversion script when interpolated `.npy` arrays are also needed. Review its output before rerunning against an existing dataset.
+
+Typical dataset layout:
+
+```text
+data/<case>/
+  params.json
+  image_files/{eta,c,pot}/<variable>_t<time>.jpg
+  npy_files/<time>.npy
+```
+
+The standard converter stacks interpolated fields in the selected variable order (by default `eta`, `c`, `pot`). Images use per-frame color scaling, so their colors do not necessarily represent comparable absolute values across frames.
+
+## Step 1: classify morphology
+
+```bash
+python step1_classify_morphology.py --data data
+```
+
+The script decodes `eta` images through the jet colormap, measures the attached deposit front, and classifies cases as `uniform`, `transitional`, or `dendritic`. It also records outcomes such as `stopped_early`, `no_growth`, and `swept`, and flags substantial detached regions for review. Thresholds and sampling options are available through `--help`.
+
+The default output `data/summary/morphology/` contains `morphology.csv`, `morphology.json`, `montage.png`, `metrics.png`, and `params_by_class.png`. Image decoding and thresholds are approximations; inspect flagged cases and perform sensitivity checks before drawing physical conclusions.
+
+## Step 2: vision-language analysis
+
+Start Ollama and install a compatible vision model, then specify its exact local name:
+
+```bash
+python step2_vlm_analysis.py --data data --model YOUR_VISION_MODEL --limit 10
+```
+
+The script selects eta frames, requests structured descriptions, and compares applicable answers with step 1. Results are saved per case under `<case>/vlm/` and summarized under `data/summary/vlm/`. Use `--cases`, `--outcomes`, `--with-metrics`, or `--overwrite` as needed; see `--help`. Without step 1 results, frames are selected evenly and answers are not checked against morphology metrics. Agreement or schema validation does not establish scientific correctness.
+
+## Conditional diffusion surrogate
+
+See [param_diffusion/README.md](param_diffusion/README.md) for training, held-out evaluation, surrogate validation, and parameter exploration. Its generated images inherit the limitations of the input image color scaling. Candidate findings should be checked with new MOOSE simulations.

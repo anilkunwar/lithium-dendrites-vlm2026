@@ -1,10 +1,26 @@
-**Generate the MOOSE simulation input files with script generate_moose_simulation_files.py.**
+# MOOSE phase-field simulations
 
-Run the simulations with MOOSE (you can use "batch.sh" for a batch run). After that, you have 2 ways to output data for machine learning:
-1. export data from ".e" files using Paraview (5.9.0) as csv, then transfer to ".npy" files using python script "generative_ai/step0_make_cvae_dataset_from_Paraview.py"
-2. **(Recommended)** directly use python script "generative_ai/step0_make_cvae_dataset_from_exodus.py" to process the ".e" output files and get transferred ".npy" files 
+The generator creates randomized input files from `template.i` and writes the sampled and derived parameters alongside them. Run commands in this section from `phase-field-model/`.
 
-Note: You need the source files under MooseProject directory to run the simulations. 
-Remember to replace the "newt" app name to your own app name.
+## Generate cases
 
-Note: Some simulation results may not be physically reasonable (because of the randomly chosen parameters), you need to manually filter the results, or choose other ranges for different parameters.
+```bash
+python generate_moose_simulation_files.py
+```
+
+The script currently generates 1,000 cases with random seed 2025 under `MooseProject/generated_inputs/`. Each case has a `.i` input file and a `.json` parameter record. Edit `NUM_CASES`, `SEED`, or `PARAM_RANGES` in the script to change the experiment. The sampled quantities are applied potential, reaction-rate noise, interfacial energy, and interface width; the generator calculates interface parameters and a random-field seed. Values written to `.i` are rounded, whereas the JSON stores sampled values.
+
+**Existing files with the same case names are overwritten.** Preserve previous inputs before regenerating if they are needed to interpret existing results.
+
+## Run simulations
+
+Build a MOOSE application containing the custom source and headers in `MooseProject/src/` and `MooseProject/include/`. Configure the executable and environment for your installation, then run the batch script from `MooseProject/`:
+
+```bash
+cd MooseProject
+MOOSE_EXEC=/absolute/path/to/your-app-opt NPROC_PER_JOB=8 MAX_PARALLEL=2 bash batch.sh
+```
+
+The script discovers `generated_inputs/case_*.i`, assigns physical cores, and writes logs to `logs/` and a run summary to `run_summary.csv`. The template writes results under `results/<case>/`. Its MPI mode activates the `moose` conda environment by default; set `CONDA_ENV` if needed. `INPUT_DIR`, `LOG_DIR`, `RESULTS_DIR`, `SUMMARY_CSV`, and `RESERVED_CORES` are also configurable environment variables. The template's output paths must remain consistent with the chosen working directory and summary settings.
+
+Inspect the run summary and logs and filter unsuccessful or physically unreasonable cases before analysis. See [the analysis README](../vision-language-model/README.md) for conversion of Exodus results.

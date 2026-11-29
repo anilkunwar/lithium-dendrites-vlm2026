@@ -386,8 +386,9 @@ class Session:
         train_params = [self.sur.case_params(dirs[n]) for n in train]
         bad = self.sur.check_derived(dict(zip(train, train_params)))
         if bad:
-            print(f"[WARN] derived parameters of {len(bad)} training cases differ from surrogate.derive(), e.g. "
-                  f"{next(iter(bad.items()))}; the generator may have changed")
+            raise ValueError(f"derived parameters of {len(bad)} training cases differ from surrogate.derive(), e.g. "
+                             f"{next(iter(bad.items()))}: every point would get inconsistent parameters. The "
+                             f"generator used for the data differs from this repository's; update surrogate.derive()")
         self.space = Space(a.axes, train_params, self.sur.cond.log)
         self.base_params, self.base_name = self.fixed_params(train_params, dirs)
         ends = sorted(self.sur.end_times().get(n) for n in train if n in self.sur.end_times())

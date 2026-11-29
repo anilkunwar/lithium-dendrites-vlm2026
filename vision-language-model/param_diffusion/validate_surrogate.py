@@ -672,6 +672,11 @@ def main(argv=None):
     else:
         kw = {"template": a.template} if a.template else {}
         sur = Surrogate(a.run, a.model, a.data, **kw)
+        # Check --sweep before any generation, so a wrong name does not cost a full run.
+        wrong = [p for p in a.sweep if p not in sur.independent]
+        if wrong:
+            raise ValueError(f"--sweep {wrong}: choose independent parameters {sur.independent}; "
+                             f"{sur.derived} are derived from them by the case generator")
         names = a.cases or list(sur.split.get("val", {}))
         if not names:
             raise ValueError("the run has no validation cases; pass --cases")
@@ -680,8 +685,11 @@ def main(argv=None):
         dirs = discover_cases(sur.data, names, sur.variables)
         bad = sur.check_derived({n: sur.case_params(d) for n, d in dirs.items()})
         if bad:
-            print(f"[WARN] derived parameters differ from the generator formulas in {len(bad)} cases, e.g. "
-                  f"{next(iter(bad.items()))}; check surrogate.derive() against the generator")
+            msg = (f"derived parameters differ from surrogate.derive() in {len(bad)} cases, e.g. "
+                   f"{next(iter(bad.items()))}; the generator used for the data differs from this repository's")
+            if a.sweep:
+                raise ValueError(msg + "; --sweep would feed inconsistent parameters, run without it")
+            print(f"[WARN] {msg} (the per-case validation uses each case's own params.json and is not affected)")
         results = [r for n, d in dirs.items() if (r := evaluate_case(n, d, sur, a, case_out)) is not None]
         if not results:
             raise ValueError("no case could be evaluated")

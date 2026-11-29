@@ -7,7 +7,9 @@
   parameters from the sampled ones (kappa, W, interface width from sigma and width_elements; L1o
   from POT_LEFT and W). The model is conditioned on all params.json keys, so a parameter that is
   changed by hand must carry its derived parameters with it; derive() repeats the generator's
-  formulas and check_derived() compares them with the training cases.
+  formulas and check_derived() compares them with the training cases. The element size DX is
+  taken from the data (interface_width_um / width_elements of every case), because the mesh of the
+  runs that produced the data may differ from the template in this repository.
 
 Every time is generated independently: images of one sample at successive times are not one
 trajectory, so statements about evolution are statistics over samples, not tracked fingers.
@@ -15,6 +17,7 @@ trajectory, so statements about evolution are statistics over samples, not track
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -42,7 +45,7 @@ SEED_KEYS = ("seed", "SEED")
 
 # Same constants and formulas as phase-field-model/generate_moose_simulation_files.py.
 DEFAULT_TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "phase-field-model", "template.i")
-DX = 1.0e-6           # m, element size of the template mesh
+DX = 1.0e-6           # m, element size of this repository's template; used only if the data does not give it
 BV_TO_AC_RATIO = 0.3  # r = BV rate / Allen-Cahn rate, fixed by the generator
 DH_MAX = 1.875        # max of h'(eta)
 DERIVED = ("interface_width_um", "kappa", "W", "L1o")
@@ -62,11 +65,11 @@ def read_constants(path):
     return consts
 
 
-def derive(values, consts):
-    """Recompute the generator's derived parameters that are present in values."""
+def derive(values, consts, dx=DX):
+    """Recompute the generator's derived parameters that are present in values (dx: element size in m)."""
     out = dict(values)
     if "width_elements" in out and "sigma" in out:
-        delta = out["width_elements"] * DX
+        delta = out["width_elements"] * dx
         if "interface_width_um" in out:
             out["interface_width_um"] = delta * 1e6
         if "kappa" in out:
@@ -134,6 +137,28 @@ class Surrogate:
         if self.derived and self.consts is None and "L1o" in self.derived:
             print(f"[WARN] template {template} not found: L1o cannot be recomputed when POT_LEFT changes")
         self.independent = [n for n in self.cond.names if n not in self.derived and n not in SEED_KEYS]
+        self.dx, self.dx_source = self.infer_dx()
+
+    def infer_dx(self, rtol=1e-6):
+        """Element size from the data: interface_width_um * 1e-6 / width_elements, the same in every case."""
+        vals = []
+        for path in glob.glob(os.path.join(self.data, "*", "params.json")):
+            with open(path) as f:
+                p = json.load(f)
+            if p.get("width_elements") and "interface_width_um" in p:
+                vals.append(p["interface_width_um"] * 1e-6 / p["width_elements"])
+        if not vals:
+            if "interface_width_um" in self.derived or "kappa" in self.derived or "W" in self.derived:
+                print(f"[WARN] no params.json with interface_width_um and width_elements under {self.data}; "
+                      f"using DX = {DX:g} m of this repository's generator")
+            return DX, "default"
+        dx = float(np.median(vals))
+        spread = max(abs(v - dx) for v in vals) / dx
+        if spread > rtol:
+            raise ValueError(f"the cases under {self.data} use different element sizes "
+                             f"({min(vals):.4g} to {max(vals):.4g} m); derived parameters cannot be recomputed")
+        print(f"element size from {len(vals)} cases: DX = {dx:.4g} m")
+        return dx, f"data ({len(vals)} cases)"
 
     # ------------------------------------------------------------ parameters
 
@@ -143,13 +168,13 @@ class Surrogate:
         if bad:
             raise ValueError(f"{bad} cannot be set directly; independent parameters: {self.independent}"
                              + (f" (derived: {self.derived})" if self.derived else ""))
-        return derive({**base, **changes}, self.consts)
+        return derive({**base, **changes}, self.consts, self.dx)
 
     def check_derived(self, params_by_case, rtol=1e-4):
         """Cases whose stored derived parameters differ from derive(); empty if the formulas match."""
         bad = {}
         for name, p in params_by_case.items():
-            q = derive(p, self.consts)
+            q = derive(p, self.consts, self.dx)
             diff = {k: (p[k], q[k]) for k in self.derived
                     if k in p and not math.isclose(p[k], q[k], rel_tol=rtol, abs_tol=1e-30)}
             if diff:
