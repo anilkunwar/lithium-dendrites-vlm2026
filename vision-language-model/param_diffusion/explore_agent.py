@@ -102,7 +102,8 @@ def parse_args(argv=None):
     p.add_argument("--max-iters", type=int, default=15)
     p.add_argument("--max-points-per-step", type=int, default=36)
     p.add_argument("--write-moose-inputs", action="store_true", help="also write MOOSE .i files for the candidates")
-    p.add_argument("--qwen-model", default="qwen3-vl:8b-instruct")
+    p.add_argument("--qwen-model", default="qwen3-vl:30b-a3b-instruct",
+                   help="Ollama vision model (instruct build; e.g. qwen3-vl:32b-instruct, qwen3-vl:235b-a22b-instruct)")
     p.add_argument("--host", default="http://127.0.0.1:11434")
     p.add_argument("--no-images", action="store_true", help="send tables only (for text-only models)")
     p.add_argument("--lang", default="English", help="language of Qwen's text fields")

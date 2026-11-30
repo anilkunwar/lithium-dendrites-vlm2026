@@ -100,7 +100,8 @@ def parse_args(argv=None):
     p.add_argument("--amp-tol", type=float, default=0.02, help="amplitude difference counted as rougher/smoother")
     p.add_argument("--no-qwen", action="store_true")
     p.add_argument("--qwen-only", action="store_true", help="skip generation and reuse saved results")
-    p.add_argument("--qwen-model", default="qwen3-vl:8b-instruct")
+    p.add_argument("--qwen-model", default="qwen3-vl:30b-a3b-instruct",
+                   help="Ollama vision model (instruct build; e.g. qwen3-vl:32b-instruct, qwen3-vl:235b-a22b-instruct)")
     p.add_argument("--host", default="http://127.0.0.1:11434")
     p.add_argument("--qwen-rows", type=int, default=2, help="surrogate samples shown to Qwen")
     p.add_argument("--panel-frames", type=int, default=5, help="times shown to Qwen")
