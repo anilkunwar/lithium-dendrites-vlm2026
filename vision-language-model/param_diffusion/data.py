@@ -7,6 +7,9 @@ condition = (case parameters, time), target = the variables' RGB images stacked 
 
 step0 draws each JPG with its own color scale (tripcolor without vmin/vmax), so colors are
 relative to each frame; the model learns the images, not absolute field values.
+
+With eta_channel, eta decoded from its jet colors is appended as one more channel (in [0, 1]); the
+interface-weighted and morphology losses of train.py act on it.
 """
 
 from __future__ import annotations
@@ -66,11 +69,17 @@ def read_image(path, size=None):
     return torch.from_numpy(np.asarray(im, dtype=np.float32) / 255.0).permute(2, 0, 1)
 
 
-def load_case(case_dir, size=None, variables=VARIABLES):
-    """Images (T, 3 * len(variables), size, size) in [0, 1], times (T,), raw params dict."""
+def load_case(case_dir, size=None, variables=VARIABLES, eta_channel=False):
+    """Images (T, 3 * len(variables) [+ 1 eta channel], size, size) in [0, 1], times (T,), raw params dict."""
     t_strs, times = frame_times(case_dir, variables)
     frames = torch.stack([torch.cat([read_image(image_path(case_dir, v, t), size) for v in variables])
                           for t in t_strs])
+    if eta_channel:
+        if "eta" not in variables:
+            raise ValueError("the eta channel needs eta among the variables")
+        from metrics import jet_to_value_fast
+        k = list(variables).index("eta")
+        frames = torch.cat([frames, jet_to_value_fast(frames[:, 3 * k:3 * k + 3])[:, None]], dim=1)
     with open(os.path.join(case_dir, "params.json")) as f:
         params = json.load(f)
     return frames, times, params

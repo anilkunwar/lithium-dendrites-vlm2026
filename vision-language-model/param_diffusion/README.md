@@ -70,6 +70,31 @@ A single sample is one draw from a stochastic model: with the noise term, the de
 pattern of a simulation is not unique. Use `--num-samples` and compare statistics such as
 `front_err`, not just the pixel RMSE.
 
+## Morphology-aware training (basev3)
+
+```bash
+python train.py --data ../data --output runs/basev3
+```
+
+The noise term makes finger positions differ between realizations, so the goal is matching morphology, not
+pixels. By default (all switchable):
+
+- `--eta-channel`: eta, decoded from the eta JPG colors at loading, is learned as one more channel.
+- `--interface-weight 4 --interface-band 2`: pixels in the interface band (0.1 < eta < 0.9, widened by 2 pixels)
+  weigh 5x in the diffusion loss.
+- `--morph-weight 0.2 --morph-max-t 0.2`: at the cleanest 20 % of diffusion timesteps, the predicted eta is compared
+  with the target through deposit area, mean front, front spread, interface length and the power spectrum of the
+  front profile (finger spacing); none of these needs the fingers at the same pixels.
+- `--select-by morph`: `best_model` has the lowest morphology score on validation conditions
+  (`--morph-eval-conds 32 --morph-eval-samples 2`): (1 - class agreement) + front error / 0.05 + amplitude
+  error / 0.03 + interface length error / 0.2, from step1's metrics.
+- `--drop-params seed SEED`: the seed is not an input. `--log-params kappa W L1o`: Noise stays linear.
+
+`metrics_train.csv` splits the loss into `loss_pix` and `loss_morph`; `metrics_eval.csv` adds `class_agree`,
+`front_mae`, `amp_mae`, `len_mae`, `morph_score`; `morphology_curves.png` shows them. The earlier pixel-only
+setup is `--no-eta-channel --interface-weight 0 --morph-weight 0 --select-by val_loss`. If the run is not good
+enough, continue it with `--resume` and a larger `--steps`.
+
 ## Validation and exploration with Qwen
 
 ```bash
@@ -110,3 +135,16 @@ base points (non-parallel curves = coupling); `pairs` maps over every pair with 
 time; `data` the MOOSE cases next to the surrogate's curves. Output: `<run>/effect_study/<stamp>/report.md` with
 all figures and tables, `summary.json`, `results.json` (`--plot-only` redraws). `--qwen` adds a drafted
 interpretation whose cited keys are checked.
+
+## Whole workflow in one command
+
+```bash
+python pipeline.py --data ../data --run runs/basev3 --t-eval 10000 --explore-axes POT_LEFT Noise --goal-file ../goals/uniform_growth.json
+```
+
+`pipeline.py` repeats rounds of train → `validate_surrogate.py` (with `--sweep` of POT_LEFT and Noise) →
+`effect_study.py` → acceptance check, adding `--extra-steps` of training per round up to `--max-rounds`. A round
+passes when the `--require` criteria pass and no surrogate trend of POT_LEFT / Noise opposes the MOOSE trend.
+Then Qwen reads the final validation and, if a round passed, `explore_agent.py` runs. Everything goes to
+`<run>/pipeline/` (`pipeline_report.md`, `round_<r>/`, `logs/`, `state.json`); rerunning the same command
+continues after an interruption.

@@ -90,7 +90,35 @@ def plot_training(run_dir):
     path = os.path.join(run_dir, "training_curves.png")
     fig.savefig(path, dpi=130)
     plt.close(fig)
+    if ev and "morph_score" in ev:
+        plot_morphology(run_dir, tr, ev)
     return path
+
+
+def plot_morphology(run_dir, tr, ev):
+    """<run>/morphology_curves.png: the two loss parts and step1 morphology of validation samples."""
+    fig, axes = plt.subplots(1, 3, figsize=(15, 3.8))
+    ax = axes[0]
+    for k, c in (("loss_pix", "C0"), ("loss_morph", "C3")):
+        if k in tr:
+            ax.plot(tr["step"], smooth(tr[k]), color=c, label=k)
+    ax.set_yscale("log"); ax.set_title("training loss parts (smoothed)"); ax.set_xlabel("step"); ax.legend(fontsize=8)
+    ax = axes[1]
+    ax.plot(ev["step"], ev["morph_score"], "o-", ms=3, color="k")
+    best = int(np.nanargmin(ev["morph_score"]))
+    ax.plot(ev["step"][best], ev["morph_score"][best], "r*", ms=12, label=f"best (step {int(ev['step'][best])})")
+    ax.set_title("morphology score (val, lower = better)"); ax.set_xlabel("step"); ax.legend(fontsize=8)
+    ax = axes[2]
+    ax.plot(ev["step"], ev["class_agree"], "o-", ms=3, color="C2", label="class agreement")
+    ax.plot(ev["step"], ev["front_mae"], "s-", ms=3, color="C0", label="front error / width")
+    ax.plot(ev["step"], ev["amp_mae"], "^-", ms=3, color="C1", label="amplitude error")
+    ax.plot(ev["step"], ev["len_mae"] / 10, "v-", ms=3, color="C4", label="interface length error / 10")
+    ax.set_title("step1 morphology vs simulation (val)"); ax.set_xlabel("step"); ax.legend(fontsize=8)
+    for ax in axes:
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(os.path.join(run_dir, "morphology_curves.png"), dpi=130)
+    plt.close(fig)
 
 
 def rgb(x, k):
