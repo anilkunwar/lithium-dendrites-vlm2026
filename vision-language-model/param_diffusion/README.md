@@ -95,3 +95,18 @@ goal is checked at `--t-eval` (default: 25th percentile of the training cases' l
 from `--times`. Results: `<run>/explore/<stamp>_<axes>/` (`report.md`, `phase.png`, `session.json`,
 `moose_candidates.json`; with `--write-moose-inputs` also MOOSE `.i` files). Qwen's conclusions are drafts until
 the MOOSE candidates are run.
+
+## Parameter effect study
+
+```bash
+python effect_study.py --run runs/base --t-eval 10000
+```
+
+`effect_study.py` varies every independent parameter over its training range (derived parameters recomputed)
+and measures the morphology of the generated eta images at `--t-eval`, with the same starting noise for every
+point. Parts (`--parts`): `oat` one-at-a-time curves and an image montage; `ice` the same sweeps from several
+base points (non-parallel curves = coupling); `pairs` maps over every pair with the interaction share H²;
+`sobol` first-order and total Sobol indices with bootstrap intervals (ST − S1 = coupling); `time` metrics against
+time; `data` the MOOSE cases next to the surrogate's curves. Output: `<run>/effect_study/<stamp>/report.md` with
+all figures and tables, `summary.json`, `results.json` (`--plot-only` redraws). `--qwen` adds a drafted
+interpretation whose cited keys are checked.
