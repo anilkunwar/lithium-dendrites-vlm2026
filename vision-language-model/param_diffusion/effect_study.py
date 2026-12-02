@@ -90,6 +90,8 @@ def parse_args(argv=None):
     p.add_argument("--grid", type=int, default=7, help="points per axis of the pair grids")
     p.add_argument("--sobol-n", type=int, default=128, help="Sobol base samples N (power of 2); cost N*(d+2) points")
     p.add_argument("--bootstrap", type=int, default=200)
+    p.add_argument("--resolve-factor", type=float, default=2.0,
+                   help="an effect is resolved only if its range is at least this many times the sample std")
     p.add_argument("--qwen", action="store_true", help="let Qwen draft an interpretation (checked against the numbers)")
     p.add_argument("--qwen-model", default="qwen3-vl:30b-a3b-instruct")
     p.add_argument("--host", default="http://127.0.0.1:11434")
@@ -261,7 +263,9 @@ class Study:
                 pts = [self.point({ni: a_, nj: b_}) for a_ in xi for b_ in xj]
                 stats, _ = self.engine.run(pts, [self.t_eval])
                 maps = {m: s["mean"][:, 0].reshape(g, g) for m, s in stats.items()}
-                out[f"{ni}|{nj}"] = {"x": xi, "y": xj, "maps": maps, "H2": {m: interaction_share(f) for m, f in maps.items()}}
+                out[f"{ni}|{nj}"] = {"x": xi, "y": xj, "maps": maps,
+                                     "maps_std": {m: s["std"][:, 0].reshape(g, g) for m, s in stats.items()},
+                                     "H2": {m: interaction_share(f) for m, f in maps.items()}}
                 print(f"pairs {ni} x {nj}: {g * g} points", flush=True)
         return out
 
@@ -358,9 +362,13 @@ def summarize(st, R):
                 xs = np.log10(x) if st.space.log[st.names.index(n)] else x
                 slopes = np.abs(np.diff(y)) / np.maximum(np.abs(np.diff(xs)), 1e-12)
                 rho = spearmanr(x, y).correlation if np.std(y) > 0 else 0.0
-                eff[n][m] = {"range": float(y.max() - y.min()), "change": float(y[-1] - y[0]),
+                rng, noise = float(y.max() - y.min()), float(np.mean(o["stats"][m]["std"]))
+                resolved = rng > 0 and rng >= a.resolve_factor * noise
+                direction = ("increases" if rho > 0.3 else "decreases" if rho < -0.3 else "flat or non-monotonic") \
+                    if resolved else "unresolved"
+                eff[n][m] = {"range": rng, "change": float(y[-1] - y[0]), "resolved": bool(resolved),
                              "spearman": float(rho) if np.isfinite(rho) else 0.0,
-                             "direction": "increases" if rho > 0.3 else "decreases" if rho < -0.3 else "flat or non-monotonic",
+                             "direction": direction,
                              # >2: most of the change happens in one step of the sweep (threshold-like)
                              "steepness": float(slopes.max() / max(slopes.mean(), 1e-12)) if len(slopes) else None,
                              "steepest_at": float(np.sqrt(x[np.argmax(slopes)] * x[np.argmax(slopes) + 1])
@@ -371,7 +379,22 @@ def summarize(st, R):
     if "ice" in R:
         S["ice_spread"] = {n: o["spread"] for n, o in R["ice"].items()}
     if "pairs" in R:
-        S["pair_interaction_H2"] = {k: v["H2"] for k, v in R["pairs"].items()}
+        # H^2 is a share of the map's variance: meaningless when the map hardly varies beyond the sample spread.
+        S["pair_interaction_H2"], S["pair_signal"] = {}, {}
+        for k, v in R["pairs"].items():
+            S["pair_interaction_H2"][k], S["pair_signal"][k] = {}, {}
+            for m in STAT_METRICS:
+                f = np.asarray(v["maps"][m])
+                if "maps_std" in v:
+                    noise = float(np.mean(v["maps_std"][m]))
+                elif "oat_effects" in S:  # results from before maps_std was kept
+                    noise = float(np.mean([S["oat_effects"][n][m]["noise_std"] for n in k.split("|")]))
+                else:
+                    noise = 0.0
+                rng = float(f.max() - f.min())
+                ok = rng > 0 and rng >= a.resolve_factor * noise
+                S["pair_signal"][k][m] = {"range": rng, "sample_std": noise, "resolved": bool(ok)}
+                S["pair_interaction_H2"][k][m] = v["H2"][m] if ok else None
     if "sobol" in R:
         S["sobol"] = R["sobol"]["indices"]
         S["sobol_N"] = R["sobol"]["N"]
@@ -385,8 +408,9 @@ def summarize(st, R):
                 y = [r[m] for r in rows]
                 moose = float(spearmanr(x, y).correlation) if len(rows) >= 5 and np.std(y) > 0 and np.std(x) > 0 else None
                 sur = S["oat_effects"][n][m]["spearman"]
-                agree[n][m] = {"moose_spearman": moose, "surrogate_spearman": sur,
-                               "same_sign": None if moose is None or abs(moose) < 0.2 or abs(sur) < 0.3
+                res = S["oat_effects"][n][m]["resolved"]
+                agree[n][m] = {"moose_spearman": moose, "surrogate_spearman": sur, "surrogate_resolved": res,
+                               "same_sign": None if moose is None or abs(moose) < 0.2 or abs(sur) < 0.3 or not res
                                else bool(np.sign(moose) == np.sign(sur))}
         S["data_vs_surrogate"] = agree
         S["data_cases"] = len(rows)
@@ -470,7 +494,7 @@ def fig_ice(st, R, m, path):
     plt.close(fig)
 
 
-def fig_pairs(st, R, m, path):
+def fig_pairs(st, R, S, m, path):
     names, d = st.names, len(st.names)
     fig, axes = plt.subplots(d, d, figsize=(2.9 * d, 2.6 * d), squeeze=False)
     for i in range(d):
@@ -489,8 +513,9 @@ def fig_pairs(st, R, m, path):
                 continue
             pr = R["pairs"][key]
             if i < j:  # upper triangle: the interaction share
-                h = pr["H2"][m]
-                ax.text(0.5, 0.5, "H² = n/a" if h is None else f"H² = {h:.2f}", ha="center", va="center", fontsize=11,
+                h = S["pair_interaction_H2"][key][m]
+                ax.text(0.5, 0.5, "no resolved signal" if h is None else f"H² = {h:.2f}", ha="center", va="center",
+                        fontsize=11 if h is not None else 9,
                         color="tab:red" if h is not None and h > 0.2 else "k")
                 ax.axis("off")
                 continue
@@ -632,7 +657,9 @@ all parameters), ranking. Metrics: front_mean (how far the deposit grew), amplit
 p_nonuniform / p_dendritic (share of non-uniform / dendritic samples).
 Rules: every finding cites evidence keys as dot paths into the JSON (e.g. "sobol.front_mean.POT_LEFT.ST"), key only, no
 values; use only keys that exist. Do not claim an interaction unless H2 or ST - S1 or ice_spread supports it; say when a
-Sobol interval includes 0; flag trends where data_vs_surrogate.same_sign is false. Write the text in {lang}.
+Sobol interval includes 0; flag trends where data_vs_surrogate.same_sign is false. An effect with resolved = false or
+direction "unresolved" is within the sample noise: do not report its direction. H2 = null means the pair map shows no
+resolved signal. Write the text in {lang}.
 
 {evidence}
 """
@@ -710,16 +737,21 @@ def write_report(st, R, S, figs, qwen, out):
                 for n, em in S["oat_effects"].items() for m, e in em.items() if m in st.a.metrics]
         L += table(["parameter", "metric", "direction", "change low to high", "range", "steepness", "steepest at",
                     "sample std"], rows)
-        L += ["", "Steepness > 2: most of the change happens within one step of the sweep (threshold-like). "
-                  "A change smaller than the sample std is not resolved.", ""]
+        L += ["", f"Steepness > 2: most of the change happens within one step of the sweep (threshold-like). "
+                  f"An effect whose range is below {st.a.resolve_factor:g} x the sample std is 'unresolved': its "
+                  f"direction and trend coefficient carry no information.", ""]
     if "ice_spread" in S or "pair_interaction_H2" in S:
         L += ["## Coupling between parameters", ""]
         if "interaction" in figs:
             L += [f"![coupling]({figs['interaction']})", ""]
         if "pair_interaction_H2" in S:
-            rows = sorted(([k.replace("|", " x "), m, fmt(h[m])] for k, h in S["pair_interaction_H2"].items()
+            rows = sorted(([k.replace("|", " x "), m, fmt(h[m]), fmt(S["pair_signal"][k][m]["range"]),
+                            fmt(S["pair_signal"][k][m]["sample_std"])] for k, h in S["pair_interaction_H2"].items()
                            for m in st.a.metrics if h[m] is not None), key=lambda r: -float(r[2]))
-            L += table(["pair", "metric", "H² (0 = additive)"], rows[:15]) + [""]
+            skipped = sum(h[m] is None for h in S["pair_interaction_H2"].values() for m in st.a.metrics)
+            L += table(["pair", "metric", "H² (0 = additive)", "map range", "sample std"], rows[:15])
+            L += ["", f"{skipped} (pair, metric) maps vary less than {st.a.resolve_factor:g} x the sample std; their H² "
+                      f"is not reported (it would be the share of noise).", ""]
             L += [f"![pairs {m}]({figs['pairs_' + m]})" for m in st.a.metrics if "pairs_" + m in figs] + [""]
         if "ice_spread" in S:
             L += ["ICE curves (spread = how much the curves differ in shape; larger = stronger coupling):", ""]
@@ -728,11 +760,13 @@ def write_report(st, R, S, figs, qwen, out):
         L += ["## Over time", "", f"![time]({figs['time']})", ""]
     if "data_vs_surrogate" in S:
         L += ["## Check against the MOOSE cases", "", f"{S['data_cases']} cases reach t = {s['t_eval']:g}.", ""]
-        rows = [[n, m, fmt(v["surrogate_spearman"]), fmt(v["moose_spearman"]), fmt(v["same_sign"])]
+        rows = [[n, m, fmt(v["surrogate_spearman"]) if v.get("surrogate_resolved", True) else "unresolved",
+                 fmt(v["moose_spearman"]), fmt(v["same_sign"])]
                 for n, vm in S["data_vs_surrogate"].items() for m, v in vm.items() if m in st.a.metrics]
         L += table(["parameter", "metric", "surrogate trend (rho)", "MOOSE trend (rho)", "same sign"], rows)
-        L += ["", "The MOOSE trend mixes all parameters (they vary together across cases); a different sign is a "
-                  "reason to check the surrogate, not proof that it is wrong.", ""]
+        L += ["", "The generator samples the parameters independently, so the MOOSE trend of one parameter is its "
+                  "average effect, with the others adding scatter. same sign = n/a when either trend is too weak or "
+                  "the surrogate effect is unresolved.", ""]
         if "data" in figs:
             L += [f"![data]({figs['data']})", ""]
     if qwen:
@@ -765,7 +799,7 @@ def draw_all(st, R, S, out):
             fig_ice(st, R, m, os.path.join(out, f"ice_{m}.png")); figs[f"ice_{m}"] = f"ice_{m}.png"
     if "pairs" in R and len(st.names) >= 2:
         for m in st.a.metrics:
-            fig_pairs(st, R, m, os.path.join(out, f"pairs_{m}.png")); figs[f"pairs_{m}"] = f"pairs_{m}.png"
+            fig_pairs(st, R, S, m, os.path.join(out, f"pairs_{m}.png")); figs[f"pairs_{m}"] = f"pairs_{m}.png"
     if "pairs" in R or "sobol" in R:
         fig_interaction_matrix(st, S, os.path.join(out, "coupling.png")); figs["interaction"] = "coupling.png"
     if "sobol" in R and fig_sobol(st, S, os.path.join(out, "sobol.png")):
