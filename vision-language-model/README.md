@@ -63,3 +63,7 @@ The script selects eta frames, requests structured descriptions, and compares ap
 ## Conditional diffusion surrogate
 
 See [param_diffusion/README.md](param_diffusion/README.md) for training, held-out evaluation, surrogate validation, and parameter exploration. Its generated images inherit the limitations of the input image color scaling. Candidate findings should be checked with new MOOSE simulations.
+
+## Qwen reasoning on simulation results
+
+See [pf_reasoner/README.md](pf_reasoner/README.md): Qwen3-VL reports grounded events, a Qwen thinking model tests rival mechanisms with measurement tools on the npy fields, a reviewer checks the analysis, and blind forecasts test whether the model understands the growth. Code decides every verdict.
