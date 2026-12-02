@@ -100,6 +100,11 @@ def parse_args(argv=None):
     p.add_argument("--amp-tol", type=float, default=0.02, help="amplitude difference counted as rougher/smoother")
     p.add_argument("--no-qwen", action="store_true")
     p.add_argument("--qwen-only", action="store_true", help="skip generation and reuse saved results")
+    p.add_argument("--report-only", action="store_true",
+                   help="redraw the class-error map and rewrite report.md from saved results (no generation, no Qwen)")
+    p.add_argument("--map-params", nargs=2, default=["POT_LEFT", "Noise"], metavar=("X", "Y"),
+                   help="parameters of the class-error map")
+    p.add_argument("--map-bins", type=int, default=7, help="bins of the first map parameter for the error rate")
     p.add_argument("--qwen-model", default="qwen3-vl:30b-a3b-instruct",
                    help="Ollama vision model (instruct build; e.g. qwen3-vl:32b-instruct, qwen3-vl:235b-a22b-instruct)")
     p.add_argument("--host", default="http://127.0.0.1:11434")
@@ -353,6 +358,72 @@ def plot_case(r, path):
     plt.close(fig)
 
 
+CLASS_SHORT = {"uniform": "u", "transitional": "t", "dendritic": "d", "none": "n"}
+CLASS_MARKER = {"uniform": "o", "transitional": "s", "dendritic": "^", "none": "x"}
+CLASS_ORDER = {"uniform": 0, "transitional": 1, "dendritic": 2}
+
+
+def class_errors(results, a):
+    """Where the class at the last time is wrong: per case in the plane of --map-params, by bins of the first one,
+    and by kind of error (adjacent classes, e.g. transitional -> dendritic, or two steps apart)."""
+    px, py = a.map_params
+    rows = [{"case": r["case"], "x": r["params"].get(px), "y": r["params"].get(py), "gt": r["gt_class"],
+             "pred": r["majority_class"], "ok": r["gt_class"] == r["majority_class"], "samples": r["sample_classes"]}
+            for r in results]
+    xs = np.array([row["x"] for row in rows if row["x"] is not None], dtype=float)
+    by_bin = []
+    if len(xs):
+        edges = np.linspace(xs.min(), xs.max(), a.map_bins + 1)
+        for i in range(a.map_bins):
+            inside = [row for row in rows if row["x"] is not None and
+                      (edges[i] <= row["x"] < edges[i + 1] or (i == a.map_bins - 1 and row["x"] == edges[-1]))]
+            by_bin.append({"range": [float(edges[i]), float(edges[i + 1])], "cases": len(inside),
+                           "errors": sum(not row["ok"] for row in inside)})
+    wrong = [row for row in rows if not row["ok"]]
+    steps = [abs(CLASS_ORDER[w["gt"]] - CLASS_ORDER[w["pred"]]) if w["gt"] in CLASS_ORDER and w["pred"] in CLASS_ORDER
+             else None for w in wrong]
+    return {"params": [px, py], "cases": rows, "by_bin": by_bin, "errors": len(wrong), "total": len(rows),
+            "error_types": dict(collections.Counter(f"{w['gt']} -> {w['pred']}" for w in wrong)),
+            "adjacent_share": float(np.mean([s_ == 1 for s_ in steps])) if wrong else None,
+            "note": "adjacent = one class apart (uniform-transitional or transitional-dendritic)"}
+
+
+def plot_class_errors(ce, path):
+    px, py = ce["params"]
+    rows = ce["cases"]
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4.6), gridspec_kw={"width_ratios": [1.4, 1]})
+    ax = axes[0]
+    for cls, mk in CLASS_MARKER.items():
+        for ok, col in ((True, "tab:green"), (False, "tab:red")):
+            sel = [r for r in rows if r["gt"] == cls and r["ok"] == ok and r["x"] is not None]
+            if sel:
+                ax.scatter([r["x"] for r in sel], [r["y"] if r["y"] is not None else 0 for r in sel], marker=mk,
+                           c=col, s=55 if not ok else 30, edgecolors="k", linewidths=0.4,
+                           label=f"MOOSE {cls}, {'right' if ok else 'wrong'}")
+    for r in rows:
+        if not r["ok"] and r["x"] is not None:
+            ax.annotate(f"{CLASS_SHORT.get(r['gt'], '?')}->{CLASS_SHORT.get(r['pred'], '?')}",
+                        (r["x"], r["y"] if r["y"] is not None else 0), fontsize=7, xytext=(4, 3), textcoords="offset points")
+    ax.set_xlabel(px), ax.set_ylabel(py)
+    ax.set_title(f"class at the last time: {ce['errors']} of {ce['total']} wrong (label: MOOSE -> surrogate)", fontsize=9)
+    ax.legend(fontsize=7, loc="best")
+    ax = axes[1]
+    if ce["by_bin"]:
+        mids = [0.5 * (b["range"][0] + b["range"][1]) for b in ce["by_bin"]]
+        rate = [b["errors"] / b["cases"] if b["cases"] else 0 for b in ce["by_bin"]]
+        width = 0.9 * (ce["by_bin"][0]["range"][1] - ce["by_bin"][0]["range"][0])
+        ax.bar(mids, rate, width=width, color="tab:red", alpha=0.7)
+        for m_, r_, b in zip(mids, rate, ce["by_bin"]):
+            ax.text(m_, r_ + 0.02, f"{b['errors']}/{b['cases']}", ha="center", fontsize=8)
+        ax.set_ylim(0, 1.1)
+    ax.set_xlabel(px), ax.set_ylabel("share of cases with the wrong class")
+    types = ", ".join(f"{k}: {v}" for k, v in sorted(ce["error_types"].items(), key=lambda kv: -kv[1]))
+    ax.set_title(f"error rate by {px}\n{types}", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def plot_summary(summary, path):
     fig, axes = plt.subplots(1, 3, figsize=(14, 3.8))
     te = summary["front_error_by_time_fraction"]
@@ -587,8 +658,10 @@ def run_qwen(results, summary, a, out_dir):
     per_case = summary["per_case"]
     worst = sorted(per_case, key=lambda n: (per_case[n]["sample_classes"].count(per_case[n]["gt_class"]),
                                             -abs(per_case[n]["final_front_diff"])))[:20]
-    evidence = {**{k: v for k, v in summary.items() if k != "per_case"},
+    evidence = {**{k: v for k, v in summary.items() if k not in ("per_case", "class_errors")},
                 "per_case": {n: per_case[n] for n in worst}, "qwen_reading": reading}
+    if summary.get("class_errors"):
+        evidence["class_errors"] = {k: v for k, v in summary["class_errors"].items() if k != "cases"}
     with open(os.path.join(out_dir, "summary.png"), "rb") as f:
         fig = f.read()
     verdict = review = None
@@ -632,6 +705,18 @@ def write_report(summary, reading, verdict, review, a, out_dir):
           f"Image metrics (means): {json.dumps({k: round(v, 4) for k, v in summary['image_metrics'].items()})}",
           f"Seed floor: {summary['seed_floor'].get('groups', 0)} replicate groups. {summary['seed_floor'].get('note', '')}",
           "", "![summary](summary.png)", ""]
+    ce = summary.get("class_errors")
+    if ce:
+        L += ["## Where the class is wrong", "",
+              f"{ce['errors']} of {ce['total']} cases have the wrong class at their last time"
+              + (f"; {ce['adjacent_share']:.0%} of the errors are between adjacent classes" if ce["adjacent_share"] is not None else "")
+              + ". Errors between adjacent classes near the stability threshold may be within the scatter of the "
+                "simulation itself; MOOSE replicates with other seeds tell how much.", "",
+              "![class errors](class_errors.png)", "",
+              "| kind of error | cases |", "|---|---|"] + \
+             [f"| {k} | {v} |" for k, v in sorted(ce["error_types"].items(), key=lambda kv: -kv[1])] + \
+             ["", f"| {ce['params'][0]} range | cases | wrong |", "|---|---|---|"] + \
+             [f"| {b['range'][0]:.3g} to {b['range'][1]:.3g} | {b['cases']} | {b['errors']} |" for b in ce["by_bin"]] + [""]
     if reading:
         L += ["## Qwen reading checks", "",
               f"- agreement of Qwen's answers with the metrics: {reading['metric_agreement_overall']}",
@@ -668,7 +753,7 @@ def main(argv=None):
     case_out = os.path.join(out_dir, "cases")
     os.makedirs(case_out, exist_ok=True)
 
-    if a.qwen_only:
+    if a.qwen_only or a.report_only:
         results, summary = load_saved(out_dir)
     else:
         kw = {"template": a.template} if a.template else {}
@@ -709,7 +794,22 @@ def main(argv=None):
         del sur
         torch.cuda.empty_cache()  # free the GPU for Ollama
 
-    if a.no_qwen or run_qwen(results, summary, a, out_dir) is None:
+    summary["class_errors"] = class_errors(results, a)
+    save_json(summary, os.path.join(out_dir, "summary.json"))
+    plot_class_errors(summary["class_errors"], os.path.join(out_dir, "class_errors.png"))
+    ce = summary["class_errors"]
+    print(f"  class errors: {ce['errors']}/{ce['total']} ({ce['error_types']})")
+
+    if a.report_only:  # keep the Qwen results of an earlier run in the report
+        reading = verdict = review = None
+        rc, vp = os.path.join(out_dir, "qwen", "reading_checks.json"), os.path.join(out_dir, "qwen", "verdict.json")
+        if os.path.exists(rc):
+            reading = json.load(open(rc))["reading"]
+        if os.path.exists(vp):
+            d = json.load(open(vp))
+            verdict, review = Verdict.model_validate(d["verdict"]), d["review"]
+        write_report(summary, reading, verdict, review, a, out_dir)
+    elif a.no_qwen or run_qwen(results, summary, a, out_dir) is None:
         write_report(summary, None, None, None, a, out_dir)
     print(f"results in {out_dir}")
 
