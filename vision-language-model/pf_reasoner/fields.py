@@ -4,6 +4,12 @@ step0 writes data/<case>/npy_files/<time>.npy with shape (H, W, n): rows follow 
 (column 0 = xmin = the electrode, where the deposit starts), channels in the order of its `variables` (default eta,
 c, pot). Values are absolute: eta in [0, 1], c normalized by c_0, pot in V. Model units: length um, time ms.
 
+With source="jpg" (or "auto" when there is no npy_files/), the frames are the step0 JPGs instead
+(image_files/<var>/<var>_t<time>.jpg, jet colors, whole domain without margins): eta is decoded from the colors as
+step1 does, which is close to absolute because eta spans 0..1 in every frame. step0 colors each JPG on its own
+range, so the decoded c and pot are only relative (0..1 between the frame's min and max): orderings, percentiles
+and ratios of gradients are meaningful, absolute values are not (Case.absolute is False).
+
 Images for Qwen are drawn from these arrays with a fixed color range, without axes or margins, so an image point
 (x, y in 0..1000, origin top-left) maps exactly onto the grid (to_grid / to_image).
 """
@@ -55,27 +61,62 @@ def read_template(path):
     return consts, domain
 
 
-class Case:
-    """Frames of one case. Frame i is the i-th time of npy_files/ in increasing order."""
+_LUT = None
 
-    def __init__(self, case_dir, template=DEFAULT_TEMPLATE, domain_um=None, variables=VARIABLES, threshold=0.5):
+
+def jpg_files(case_dir, var):
+    """[(time, path)] of image_files/<var>/<var>_t<time>.jpg|png, sorted by time."""
+    out = []
+    for f in glob.glob(os.path.join(case_dir, "image_files", var, f"{var}_t*")):
+        m = re.search(rf"{var}_t([-+0-9.eE]+)\.(?:jpg|png)$", os.path.basename(f))
+        if m:
+            out.append((float(m.group(1)), f))
+    return sorted(out)
+
+
+def decode_jpg(path, size):
+    """jet JPG -> values in [0, 1] on a (size, size) grid, row 0 = ymin."""
+    global _LUT
+    if _LUT is None:
+        _LUT = step1.jet_lookup()
+    return step1.decode(path, _LUT, size)[0][::-1].astype(np.float64)
+
+
+class Case:
+    """Frames of one case. Frame i is the i-th time (npy_files/ or the eta JPGs) in increasing order."""
+
+    def __init__(self, case_dir, template=DEFAULT_TEMPLATE, domain_um=None, variables=VARIABLES, threshold=0.5,
+                 source="auto", jpg_size=256):
         self.dir = os.path.abspath(case_dir)
         self.name = os.path.basename(self.dir.rstrip("/"))
-        timed = []
-        for f in glob.glob(os.path.join(self.dir, "npy_files", "*.npy")):
-            try:
-                timed.append((float(os.path.basename(f)[:-4]), f))
-            except ValueError:
-                pass
-        if not timed:
-            raise FileNotFoundError(f"no <time>.npy files in {self.dir}/npy_files (run step0_make_dataset_from_exodus.py)")
-        timed.sort()
+        has_npy = bool(glob.glob(os.path.join(self.dir, "npy_files", "*.npy")))
+        self.source = ("npy" if has_npy else "jpg") if source == "auto" else source
+        self.absolute = self.source == "npy"
+        if self.source == "npy":
+            timed = []
+            for f in glob.glob(os.path.join(self.dir, "npy_files", "*.npy")):
+                try:
+                    timed.append((float(os.path.basename(f)[:-4]), f))
+                except ValueError:
+                    pass
+            if not timed:
+                raise FileNotFoundError(f"no <time>.npy files in {self.dir}/npy_files (run step0_make_dataset_from_exodus.py)")
+            timed.sort()
+            self.variables = tuple(variables)
+            missing = {"eta", "c", "pot"} - set(self.variables)
+            if missing:
+                raise ValueError(f"variables must include {sorted(missing)}")
+            H, W, _ = np.load(timed[0][1], mmap_mode="r").shape
+        else:
+            timed = step1.frame_files(self.dir)
+            if not timed:
+                raise FileNotFoundError(f"no eta JPGs in {self.dir}/image_files/eta (run step0)")
+            # c and pot JPGs of the same time, where present
+            self.jpg = {v: {round(t, 6): f for t, f in jpg_files(self.dir, v)} for v in ("c", "pot")}
+            self.variables = ("eta",) + tuple(v for v in ("c", "pot") if self.jpg[v])
+            H = W = int(jpg_size)
         self.times = np.array([t for t, _ in timed])
         self.files = [f for _, f in timed]
-        self.variables = tuple(variables)
-        missing = {"eta", "c", "pot"} - set(self.variables)
-        if missing:
-            raise ValueError(f"variables must include {sorted(missing)}")
         p = os.path.join(self.dir, "params.json")
         self.params = json.load(open(p)) if os.path.exists(p) else {}
         consts, dom = read_template(template)
@@ -83,7 +124,6 @@ class Case:
         self.consts = {**consts, **{k: float(v) for k, v in self.params.items() if isinstance(v, (int, float))}}
         self.domain_um = tuple(domain_um) if domain_um else (dom or (200.0, 200.0))
         self.threshold = threshold
-        H, W, _ = np.load(self.files[0], mmap_mode="r").shape
         self.shape = (H, W)
         self.dx = self.domain_um[0] / (W - 1)  # um per column
         self.dy = self.domain_um[1] / (H - 1)  # um per row
@@ -103,9 +143,23 @@ class Case:
         if i not in self._cache:
             if len(self._cache) > 24:
                 self._cache.pop(next(iter(self._cache)))
-            a = np.load(self.files[i])
-            self._cache[i] = {v: np.nan_to_num(a[..., k].astype(np.float64)) for k, v in enumerate(self.variables)}
+            if self.source == "npy":
+                a = np.load(self.files[i])
+                self._cache[i] = {v: np.nan_to_num(a[..., k].astype(np.float64)) for k, v in enumerate(self.variables)}
+            else:
+                # JPG row 0 is the top of the domain (ymax); flip so that row 0 = ymin as in the npy files.
+                d = {"eta": decode_jpg(self.files[i], self.shape[0])}
+                for v in ("c", "pot"):
+                    f = self.jpg[v].get(round(float(self.times[i]), 6))
+                    if f:
+                        d[v] = decode_jpg(f, self.shape[0])
+                self._cache[i] = d
         return self._cache[i]
+
+    def need(self, *variables):
+        miss = [v for v in variables if v not in self.variables]
+        if miss:
+            raise ValueError(f"this case has no {miss} images")
 
     # ------------------------------------------------------------ coordinates
     def to_grid(self, x, y):

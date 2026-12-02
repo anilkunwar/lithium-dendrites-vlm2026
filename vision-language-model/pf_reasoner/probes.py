@@ -31,6 +31,8 @@ def probe(description, **params):
 
 
 FRAME = ("integer", "frame index (see the frame table)")
+RELATIVE_NOTE = ("from JPGs: eta decoded from colors; c and pot are relative to each frame's color range (0..1), so "
+                 "only orderings and ratios of their gradients are meaningful")
 
 
 def r(x, n=4):
@@ -70,6 +72,8 @@ class Lab:
             result = rnd(PROBES[name]["fn"](self, **args))
         except (TypeError, ValueError, KeyError, IndexError) as e:
             result = {"error": f"{type(e).__name__}: {e}"}
+        if not self.case.absolute and "error" not in result:
+            result["scale"] = RELATIVE_NOTE
         rec = {"id": f"M{len(self.log) + 1}", "probe": name, "args": args, "result": result, "source": source}
         self.log.append(rec)
         return rec
@@ -154,6 +158,12 @@ def tip_environment(lab, frame, y_um, ahead_um=5.0):
     finally:
         lab.ahead_um = old
     cf = lab.c_far(frame)
+    geo = {"tip_x_um": tip["x_um"], "tip_y_um": tip["y_um"], "radius_um": tip["radius_um"],
+           "valley_x_um": f[v], "valley_y_um": v * c.dy}
+    if not c.absolute:  # relative c and pot: an affine rescaling keeps orderings and the E ratio
+        return {**geo, "c_rel_tip": at_tip["c"], "c_rel_valley": at_val["c"], "c_rel_far": cf,
+                "c_rel_tip_minus_valley": at_tip["c"] - at_val["c"],
+                "E_ratio": at_tip["E"] / max(at_val["E"], 1e-12), "eta_sampled_tip": at_tip["eta"]}
     s2 = c.consts.get("S2o", float("nan"))
     return {"tip_x_um": tip["x_um"], "tip_y_um": tip["y_um"], "radius_um": tip["radius_um"],
             "valley_x_um": f[v], "valley_y_um": v * c.dy, "c_far": cf,
@@ -340,10 +350,16 @@ def dimensionless(lab, frame_from, frame_to):
 def artifact_check(lab, frame, c_pileup=1.5):
     c = lab.case
     f = c.frame(frame)
-    eta, cc = f["eta"], f["c"]
+    eta, cc = f["eta"], f.get("c")
     mask, att = c.deposit(frame)
     metal = eta > 0.9
     a = c.dx * c.dy
+    if not c.absolute:
+        out = {"diffuse_fraction": ((eta > 0.3) & (eta < 0.7)).sum() / max(mask.sum(), 1),
+               "detached_area_um2": (mask & ~att).sum() * c.dx * c.dy,
+               "note": "JPG data: c range and ions in the metal cannot be checked (relative colors)"}
+        out["flags"] = ["diffuse_interface"] if out["diffuse_fraction"] > 0.3 else []
+        return out
     out = {"c_max": cc.max(), "c_min": cc.min(), "c_mean_in_metal": cc[metal].mean() if metal.any() else None,
            "pileup_area_um2": (cc > c_pileup).sum() * a,
            "diffuse_fraction": ((eta > 0.3) & (eta < 0.7)).sum() / max(mask.sum(), 1),

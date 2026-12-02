@@ -140,11 +140,15 @@ def verify(case, lab, obs, frames, tol_um=8.0, window_um=15.0):
             f = case.frame(i)
             r0, r1 = int(max(0, row - tol_um / case.dy)), int(row + tol_um / case.dy) + 1
             c0, c1 = int(max(0, col - tol_um / case.dx)), int(col + tol_um / case.dx) + 1
-            local_c = float(f["c"][r0:r1, c0:c1].max())
             local_mid = float(((f["eta"][r0:r1, c0:c1] > 0.3) & (f["eta"][r0:r1, c0:c1] < 0.7)).mean())
-            ev_.update(local_c_max=local_c, local_diffuse_fraction=local_mid)
-            ok = bool(flags) and (local_c > 1.5 or local_mid > 0.3)
-            status, why = ("verified" if ok else "refuted"), f"flags {flags}, local c max {local_c:.2f}"
+            ev_["local_diffuse_fraction"] = local_mid
+            if case.absolute:  # c from JPGs is relative to the frame, so pile-up can only be checked on npy data
+                local_c = float(f["c"][r0:r1, c0:c1].max())
+                ev_["local_c_max"] = local_c
+                ok = bool(flags) and (local_c > 1.5 or local_mid > 0.3)
+            else:
+                ok = bool(flags) and local_mid > 0.3
+            status, why = ("verified" if ok else "refuted"), f"flags {flags}, local diffuse fraction {local_mid:.2f}"
         rec.update(status=status, reason=why, evidence=ev_)
         out.append(rec)
     return out

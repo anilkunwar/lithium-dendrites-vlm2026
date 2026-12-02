@@ -12,7 +12,8 @@ Stages (--stages, default all):
   forecast   prediction before observation: the front at the next frame from the frames so far (blind_tests.py).
   hidden     from eta alone, where are c lowest and the field strongest? Checked on the npy fields.
 
-Input: data/<case>/npy_files/<time>.npy and params.json from step0_make_dataset_from_exodus.py. Output in --output
+Input: data/<case>/npy_files/<time>.npy and params.json from step0_make_dataset_from_exodus.py, or only the step0
+JPGs (--source jpg; eta decoded from the colors, c and pot relative to each frame). Output in --output
 (default <case>/pf_reasoner/<stamp>): report.md, overlay.png, forecast.png, events.json, theory_*.json,
 critique*.json, blind.json, probes.json (every measurement, M ids), transcript.jsonl (all Qwen exchanges with
 their thinking). Rerunning with the same --output reuses finished stages (--overwrite redoes them).
@@ -79,6 +80,9 @@ def parse_args(argv=None):
     p.add_argument("--tol-um", type=float, default=8.0, help="event position tolerance")
     p.add_argument("--domain-um", type=float, nargs=2, help="domain size Lx Ly (default: mesh of --template)")
     p.add_argument("--template", default=DEFAULT_TEMPLATE, help="MOOSE template for constants and mesh size")
+    p.add_argument("--source", choices=["auto", "npy", "jpg"], default="auto",
+                   help="npy fields (absolute) or the step0 JPGs (eta decoded, c and pot relative); auto: npy if present")
+    p.add_argument("--jpg-size", type=int, default=256, help="grid size the JPGs are decoded to")
     a = p.parse_args(argv)
     a.critic_model = a.critic_model or a.vision_model
     if not a.output:
@@ -90,7 +94,7 @@ class Run:
     def __init__(self, a):
         self.a = a
         os.makedirs(a.output, exist_ok=True)
-        self.case = Case(a.case, a.template, a.domain_um)
+        self.case = Case(a.case, a.template, a.domain_um, source=a.source, jpg_size=a.jpg_size)
         self.lab = Lab(self.case, a.tip_prominence, a.ahead_um)
         if os.path.exists(self.path("probes.json")) and not a.overwrite:
             self.lab.log = json.load(open(self.path("probes.json")))
@@ -247,7 +251,8 @@ class Run:
         L = [f"# PF-Reasoner: {c.name}", "",
              f"Models: observer `{a.vision_model}`, theorist `{a.reason_model}` (thinking {'on' if self.think else 'off'}), "
              f"critic `{a.critic_model}`. Frames shown: {self.shown} of 0..{len(c) - 1}. Domain {c.domain_um[0]:g} x "
-             f"{c.domain_um[1]:g} um, grid {c.shape[1]} x {c.shape[0]}.", "",
+             f"{c.domain_um[1]:g} um, grid {c.shape[1]} x {c.shape[0]}, data: {c.source}"
+             + ("" if c.absolute else " (c and pot relative to each frame; absolute checks skipped)") + ".", "",
              "Verdicts below come from code on the npy fields; Qwen's text is a draft explanation. Every number "
              "cited as M.. is in probes.json.", "", "## Artefact checks", "",
              "| frame | t (ms) | c max | c in metal | diffuse fraction | flags |", "|---|---|---|---|---|---|"]

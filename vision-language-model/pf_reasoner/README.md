@@ -4,10 +4,28 @@ Qwen reads one phase-field case the way a scientist would: it watches the growth
 measures the fields to test them, has its analysis reviewed, and is tested blind. Code decides every verdict on
 the absolute npy fields; Qwen's text is a draft explanation.
 
-Unlike `param_diffusion`, nothing is trained here: the input is the MOOSE result itself
-(`data/<case>/npy_files/<time>.npy` and `params.json` from `step0_make_dataset_from_exodus.py`). Images for Qwen
-are drawn from the npy arrays with a fixed color range and no margins, so a point Qwen names maps exactly onto the
-grid.
+Unlike `param_diffusion`, nothing is trained here: the input is the MOOSE result itself, either the npy fields
+(`data/<case>/npy_files/<time>.npy` from `step0_make_dataset_from_exodus.py`, absolute values) or only the step0
+JPGs (`--source jpg`; default when a case has no npy files). From the JPGs eta is decoded from the jet colors as in
+step1; c and pot are only relative to each frame's color range, so probes then report orderings and ratios (e.g. the
+field ratio tip / valley) and skip absolute checks (ion pile-up, current density). Images for Qwen are redrawn from
+the arrays with a fixed color range and no margins, so a point Qwen names maps exactly onto the grid.
+
+## Whole workflow (`pipeline.py`)
+
+```bash
+python pipeline.py --data ../data
+python pipeline.py --data ../data --n-cases 6 --n-cf 2 --moose-dir ../../phase-field-model/MooseProject/generated_inputs
+```
+
+laws over all cases → choose `--n-cases` cases spread over the final classes and POT_LEFT (or `--cases`) →
+`run_case.py` on each → counterfactual plans for `--n-cf` of them (MOOSE inputs only) → evaluation of every plan
+whose runs are already converted in `--data`. Run the written inputs with MOOSE, convert them with step0 and rerun
+the same command: finished steps are kept and the new runs are evaluated. `pipeline_report.md` (in
+`<data>/summary/pf_pipeline/`) links every report and lists the MOOSE inputs still to run. `--steps` / `--redo`
+choose steps; `--laws-args`, `--run-args`, `--cf-args` pass extra arguments.
+
+## One case
 
 ```bash
 python run_case.py --case ../data/case_001
@@ -32,6 +50,45 @@ Ollama has no video input, so frames are sent as an ordered image list with thei
 model names are examples; use the tags installed on your Ollama server. A text-only reasoning model needs
 `--no-theorist-images` and cannot run `forecast` / `hidden`.
 
+## Cross-case law distillation (`laws.py`, JPG-based)
+
+```bash
+python laws.py --data ../data
+python laws.py --data ../data --no-qwen      # features, one-parameter baselines and the law book recheck only
+```
+
+From the eta JPGs of every case code measures onset time, front speed before onset, growth rate of the front
+amplitude, finger spacing and the final morphology (`features.py`). The cases are split once into fit and held-out
+cases. A Qwen thinking model sees the fit cases only (table summary, scatter of observables against parameters,
+last frames ordered by POT_LEFT and Noise), calls `correlations` and `fit_law` (expression with coefficients
+k1..k4, fitted by code with several starts, 5-fold CV), and submits laws with their physics. Code then scores every
+law on the held-out cases against the best one-parameter law it finds itself: `accepted`, `weak` (no better than
+that baseline) or `rejected`. Accepted laws go into `data/summary/laws/lawbook.json`, which is kept: each session
+first refits every law of the book on the current data and appends whether it still holds. Counterfactual runs that
+change the initial surface or the noise field are left out.
+
+## Counterfactual experiments (`counterfactual.py`, JPG-based)
+
+```bash
+python counterfactual.py propose --case ../data/case_012 --n 3 --lawbook ../data/summary/laws/lawbook.json
+# run the written case_012_cfNN.i with MOOSE, convert with step0, then
+python counterfactual.py evaluate --plan ../data/case_012/pf_reasoner/counterfactual/<stamp>/plan.json --data ../data
+```
+
+`propose`: Qwen looks at the case (eta frames from JPGs, tips marked by code), may measure with the probes, and
+designs experiments that separate a hypothesis about this case from a rival: `seed_bumps` (bumps or grooves on
+the initial electrode), `new_noise_seed`, `param_change` (one sampled parameter; kappa, W, L1o recomputed as the
+generator does) or `quiet_noise_strip` (noise off in a strip; uses ParsedMaterial `extra_symbols`, check your MOOSE
+version). Both sides state their outcome at a comparison time before anything runs (at least one must contradict
+the other); code checks the ranges and writes `<case>_cfNN.i` / `.json` (`--moose-dir` also writes them to
+`generated_inputs/`) and `plan.json` with a hash of the predictions. Nothing is run. The case must come from the
+current generator (params.json with sigma, width_elements and seed).
+
+`evaluate`: code measures the original and each counterfactual at the comparison time and checks every
+prediction: hypothesis supported, rival supported, both fit (not separated) or neither. Qwen (vision) may then draft
+what was learned from the side-by-side images and the code checks (`--no-qwen` skips it). Output:
+`evaluation.md`, `evaluation.json`, `X*_<case>.png`.
+
 ## Probes (`probes.py`)
 
 All on the npy fields (um, ms, c / c_0, V, V/m, A/m^2); every call gets an id M.. and is saved in `probes.json`.
@@ -53,7 +110,7 @@ with `forecast.png`), `events.json`, `theory_s*.json` (answer, ledger, thinking)
 
 ## Limits
 
-- One case at a time; scaling laws across cases need more cases.
+- `run_case.py` reads one case at a time; cross-case laws are in `laws.py`.
 - The domain size comes from the mesh of `--template` (200 x 200 um); pass `--domain-um` for cases run with a
   different mesh, otherwise all lengths are scaled wrongly.
 - Parameters missing from older `params.json` files (e.g. `sigma`, `W`) make some theory probes return an error
