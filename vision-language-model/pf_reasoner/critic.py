@@ -12,18 +12,18 @@ from pydantic import BaseModel, ConfigDict, Field
 
 class Issue(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    target: str = Field(description="hypothesis id (H..) or 'summary'")
+    target: str = Field(max_length=16, description="hypothesis id (H..) or 'summary'")
     kind: Literal["unsupported_claim", "contradicts_measurement", "unit_or_scale", "overreach", "missing_rival",
                   "weak_test", "artifact_ignored", "other"]
     severity: Literal["low", "medium", "high"]
-    explanation: str
-    cites: List[str] = Field(description="probe ids (M..) that show the problem")
+    explanation: str = Field(max_length=400)
+    cites: List[str] = Field(max_length=8, description="probe ids (M..) that show the problem")
 
 
 class Review(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    issues: List[Issue]
-    weakest: str = Field(description="the single weakest claim and why")
+    issues: List[Issue] = Field(max_length=10)
+    weakest: str = Field(max_length=400, description="the single weakest claim and why")
     verdict: Literal["accept", "revise"]
 
 

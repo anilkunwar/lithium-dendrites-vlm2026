@@ -43,7 +43,7 @@ from critic import review
 from fields import DEFAULT_TEMPLATE, Case
 from observer import Observation, observe, verify
 from probes import Lab
-from qwen_client import Qwen
+from qwen_client import add_args, from_args
 from theorist import Theory, agreement, judge, standing, theorize
 
 STAGES = ("observe", "theorize", "critique", "forecast", "hidden")
@@ -69,7 +69,7 @@ def parse_args(argv=None):
     p.add_argument("--lang", default="English", help="language of Qwen's text fields")
     # analysis
     p.add_argument("--frames", type=int, default=8, help="frames shown to Qwen, spread over the run")
-    p.add_argument("--samples", type=int, default=1, help="theorist samples for self-consistency (> 1: temperature 0.7)")
+    p.add_argument("--samples", type=int, default=1, help="theorist samples for self-consistency (seeds 0..K-1)")
     p.add_argument("--revise-rounds", type=int, default=1)
     p.add_argument("--max-calls", type=int, default=40, help="probe calls per theorist session")
     p.add_argument("--forecast-at", type=float, nargs="+", default=[0.5, 0.75],
@@ -83,6 +83,7 @@ def parse_args(argv=None):
     p.add_argument("--source", choices=["auto", "npy", "jpg"], default="auto",
                    help="npy fields (absolute) or the step0 JPGs (eta decoded, c and pot relative); auto: npy if present")
     p.add_argument("--jpg-size", type=int, default=256, help="grid size the JPGs are decoded to")
+    add_args(p)
     a = p.parse_args(argv)
     a.critic_model = a.critic_model or a.vision_model
     if not a.output:
@@ -98,7 +99,7 @@ class Run:
         self.lab = Lab(self.case, a.tip_prominence, a.ahead_um)
         if os.path.exists(self.path("probes.json")) and not a.overwrite:
             self.lab.log = json.load(open(self.path("probes.json")))
-        self.qwen = Qwen(a.host, a.timeout, a.num_ctx, self.path("transcript.jsonl"))
+        self.qwen = from_args(a, self.path("transcript.jsonl"))
         self.shown = self.case.pick_frames(a.frames)
         self.think = not a.no_think
 
@@ -143,7 +144,7 @@ class Run:
                 tag = f"theorist_s{s}"
                 ans, thoughts, _ = theorize(self.qwen, self.case, self.lab, a.reason_model, events, self.shown,
                                             think=self.think, images=not a.no_theorist_images, lang=a.lang,
-                                            temperature=0.0 if a.samples == 1 else 0.7, seed=s,
+                                            seed=s,
                                             max_calls=a.max_calls, tag=tag)
                 if ans is None:
                     print(f"[WARN] theorist sample {s}: no valid answer")
@@ -266,6 +267,9 @@ class Run:
             for e in ev["events"]:
                 L.append(f"| {e['id']} | {e['type']} | {e['frame_used']} | {e['x_um']:.0f}, {e['y_um']:.0f} | "
                          f"{e['confidence']} | {e['status']} | {e['reason']} |")
+            n_center = sum(e.get("at_center", False) for e in ev["events"])
+            if n_center:
+                L += ["", f"{n_center} of {len(ev['events'])} event points are at the image center (likely not located)."]
             L += ["", f"Observer narrative: {ev['observation']['narrative']}"]
         if theory:
             L += ["", "## Hypotheses and tests", "",
@@ -331,6 +335,13 @@ class Run:
 def main(argv=None):
     a = parse_args(argv)
     run = Run(a)
+    need = set()
+    if {"observe", "critique"} & set(a.stages):
+        need |= {a.vision_model, a.critic_model}
+    if {"theorize", "critique", "forecast", "hidden"} & set(a.stages):
+        need.add(a.reason_model)
+    if need:
+        run.qwen.check_models(need)
     art = run.artifacts()
     ev = theory = None
     theories, crit, blind = [], [], {}

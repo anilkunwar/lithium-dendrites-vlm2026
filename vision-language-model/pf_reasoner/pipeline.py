@@ -41,6 +41,8 @@ import shlex
 import subprocess
 import sys
 
+from qwen_client import add_args, from_args
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 STEPS = ("laws", "select", "read", "propose", "evaluate")
 GENERATOR_KEYS = ("POT_LEFT", "Noise", "sigma", "width_elements", "seed")
@@ -61,6 +63,8 @@ def parse_args(argv=None):
     p.add_argument("--moose-dir", help="also write the counterfactual .i / .json files here")
     # models
     p.add_argument("--host", default="http://127.0.0.1:11434")
+    p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--num-ctx", type=int, default=32768)
     p.add_argument("--vision-model", default="qwen3-vl:30b-a3b-instruct")
     p.add_argument("--reason-model", default="qwen3-vl:30b-a3b-thinking")
     p.add_argument("--no-think", action="store_true")
@@ -76,6 +80,7 @@ def parse_args(argv=None):
     p.add_argument("--laws-args", default="", help="extra laws.py arguments (quoted)")
     p.add_argument("--run-args", default="", help="extra run_case.py arguments (quoted)")
     p.add_argument("--cf-args", default="", help="extra counterfactual.py propose arguments (quoted)")
+    add_args(p)
     a = p.parse_args(argv)
     a.output = a.output or os.path.join(a.data, "summary", "pf_pipeline")
     # the scripts run with cwd = pf_reasoner/, so pass absolute paths
@@ -99,6 +104,23 @@ class Pipeline:
     def save(self):
         with open(self.state_path, "w") as f:
             json.dump(self.state, f, indent=2)
+
+    def qwen_args(self):
+        """Ollama options passed to every script."""
+        return ["--host", self.a.host, "--timeout", self.a.timeout, "--num-ctx", self.a.num_ctx,
+                "--retries", self.a.retries, "--keep-alive", self.a.keep_alive,
+                *self.common("no-unload")]
+
+    def check_models(self):
+        a, need = self.a, set()
+        if "laws" in a.steps and not a.no_laws_qwen:
+            need.add(a.reason_model)
+        if {"read", "propose"} & set(a.steps):
+            need.add(a.reason_model)
+        if "read" in a.steps or ("evaluate" in a.steps and not a.no_eval_qwen):
+            need.add(a.vision_model)
+        if need:
+            from_args(a, None).check_models(need)
 
     def common(self, *keys):
         a, out = self.a, []
@@ -149,8 +171,8 @@ class Pipeline:
             return
         out = os.path.join(self.root, "laws")
         args = ["--data", os.path.abspath(self.a.data), "--output", os.path.abspath(out), "--min-cases", self.a.min_cases,
-                "--reason-model", self.a.reason_model, "--lang", self.a.lang, "--host", self.a.host,
-                *self.common("jpg-size", "domain-um", "template", "no-think")]
+                "--reason-model", self.a.reason_model, "--lang", self.a.lang, *self.qwen_args(),
+                *self.common("jpg-size", "domain-um", "template", "no-think", "reason-temperature")]
         if self.a.no_laws_qwen:
             args.append("--no-qwen")
         self.call("laws", "laws.py", args + shlex.split(self.a.laws_args))
@@ -195,7 +217,8 @@ class Pipeline:
             out = os.path.join(self.root, "cases", name)
             args = ["--case", os.path.abspath(os.path.join(self.a.data, name)), "--output", os.path.abspath(out),
                     "--vision-model", self.a.vision_model, "--reason-model", self.a.reason_model, "--lang", self.a.lang,
-                    "--host", self.a.host, *self.common("source", "jpg-size", "domain-um", "template", "no-think")]
+                    *self.qwen_args(), *self.common("source", "jpg-size", "domain-um", "template", "no-think",
+                                                    "temperature", "reason-temperature")]
             if "read" in self.a.redo:
                 args.append("--overwrite")
             ok = self.call(f"read_{name}", "run_case.py", args + shlex.split(self.a.run_args), fail_ok=True)
@@ -221,7 +244,8 @@ class Pipeline:
             out = os.path.join(self.root, "counterfactual", name)
             args = ["propose", "--case", os.path.abspath(os.path.join(self.a.data, name)), "--output", os.path.abspath(out),
                     "--n", self.a.n_experiments, "--reason-model", self.a.reason_model, "--lang", self.a.lang,
-                    "--host", self.a.host, *self.common("jpg-size", "domain-um", "template", "no-think", "moose-dir")]
+                    *self.qwen_args(), *self.common("jpg-size", "domain-um", "template", "no-think", "moose-dir",
+                                                    "reason-temperature")]
             if os.path.exists(self.lawbook):
                 args += ["--lawbook", os.path.abspath(self.lawbook)]
             if self.call(f"propose_{name}", "counterfactual.py", args + shlex.split(self.a.cf_args), fail_ok=True):
@@ -241,8 +265,8 @@ class Pipeline:
             if self.state["evaluated"].get(name) == ready and "evaluate" not in self.a.redo:
                 continue
             args = ["evaluate", "--plan", os.path.abspath(plan_path), "--data", os.path.abspath(self.a.data),
-                    "--vision-model", self.a.vision_model, "--lang", self.a.lang, "--host", self.a.host,
-                    *self.common("jpg-size", "domain-um", "template")]
+                    "--vision-model", self.a.vision_model, "--lang", self.a.lang, *self.qwen_args(),
+                    *self.common("jpg-size", "domain-um", "template", "temperature")]
             if self.a.no_eval_qwen:
                 args.append("--no-qwen")
             if self.call(f"evaluate_{name}", "counterfactual.py", args, fail_ok=True):
@@ -337,6 +361,7 @@ def latest_theory(d):
 def main(argv=None):
     a = parse_args(argv)
     pl = Pipeline(a)
+    pl.check_models()
     try:
         if pl.todo("laws"):
             pl.laws()

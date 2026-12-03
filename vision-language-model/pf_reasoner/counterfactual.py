@@ -54,7 +54,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from features import measure
 from fields import DEFAULT_TEMPLATE, Case, read_template
 from probes import Lab
-from qwen_client import Qwen, b64, submit_tool
+from qwen_client import add_args, b64, from_args, submit_tool
 
 # As in phase-field-model/generate_moose_simulation_files.py (not imported: it creates folders on import).
 PARAM_RANGES = {"POT_LEFT": (-0.45, -0.1), "Noise": (0.0, 0.9), "sigma": (0.3, 0.6), "width_elements": (5.0, 10.0)}
@@ -95,28 +95,28 @@ class Prediction(BaseModel):
 
 class Experiment(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str = Field(description="X1, X2, ...")
-    question: str
-    hypothesis: str
-    rival: str
+    id: str = Field(max_length=8, description="X1, X2, ...")
+    question: str = Field(max_length=300)
+    hypothesis: str = Field(max_length=300)
+    rival: str = Field(max_length=300)
     intervention: Intervention
     t_eval_ms: float = Field(description="time at which both runs are compared (<= the original's last time)")
-    predictions: List[Prediction] = Field(description="outcome if the hypothesis is right")
-    rival_predictions: List[Prediction] = Field(description="outcome if the rival is right")
+    predictions: List[Prediction] = Field(max_length=8, description="outcome if the hypothesis is right")
+    rival_predictions: List[Prediction] = Field(max_length=8, description="outcome if the rival is right")
     cites: List[str] = Field(default_factory=list, description="probe ids (M..) used")
 
 
 class Plan(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    experiments: List[Experiment]
-    rationale: str
+    experiments: List[Experiment] = Field(max_length=8)
+    rationale: str = Field(max_length=1000)
 
 
 class Reading(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    learned: str
-    surprises: List[str]
-    next_question: str
+    learned: str = Field(max_length=1500)
+    surprises: List[str] = Field(max_length=5)
+    next_question: str = Field(max_length=400)
 
 
 PROMPT = """You design counterfactual MOOSE experiments for a phase-field simulation of lithium electrodeposition.
@@ -157,6 +157,7 @@ def parse_args(argv=None):
         q.add_argument("--template", default=DEFAULT_TEMPLATE)
         q.add_argument("--tip-prominence", type=float, default=3.0)
         q.add_argument("--tip-tol-um", type=float, default=8.0)
+        add_args(q)
     q = sub.choices["propose"]
     q.add_argument("--case", required=True)
     q.add_argument("--output", help="default: <case>/pf_reasoner/counterfactual/<stamp>")
@@ -319,7 +320,8 @@ def propose(a):
                            tips=json.dumps([{"x_um": round(t["x_um"], 1), "y_um": round(t["y_um"], 1)} for t in tips]),
                            morph=morph, laws=laws, n=a.n, ranges=json.dumps(PARAM_RANGES), t_last=case.times[-1],
                            lang=a.lang)
-    qwen = Qwen(a.host, a.timeout, a.num_ctx, os.path.join(out, "transcript.jsonl"))
+    qwen = from_args(a, os.path.join(out, "transcript.jsonl"))
+    qwen.check_models([a.reason_model])
     msgs = [{"role": "user", "content": prompt, "images": b64(imgs)}]
     plan, thoughts = qwen.session(a.reason_model, msgs, lab.tools() + [submit_tool("submit_plan", Plan, "Submit the experiments.")],
                                   lambda n, args: lab.call(n, args, source="qwen"), "submit_plan", Plan,
@@ -494,7 +496,13 @@ def qwen_reading(a, plan, done, out):
               f"\nWhat did these experiments teach about how this deposit formed? Base every statement on the code "
               f"checks; the images are for context. Write in {a.lang}.")
     try:
-        ans, _ = Qwen(a.host, a.timeout, a.num_ctx, os.path.join(out, "transcript.jsonl")).ask(
+        qwen = from_args(a, os.path.join(out, "transcript.jsonl"))
+        try:
+            qwen.check_models([a.vision_model])
+        except SystemExit as e:  # the code verdicts are still written
+            print(f"[WARN] {e}")
+            return None
+        ans, _ = qwen.ask(
             a.vision_model, prompt, imgs, Reading, think=False, tag="cf_reading")
     except (urllib.error.URLError, TimeoutError) as e:
         print(f"[WARN] Ollama request failed: {e}")

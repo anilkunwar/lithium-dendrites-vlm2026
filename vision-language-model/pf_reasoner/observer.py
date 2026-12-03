@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import List, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 EventType = Literal["tip_emergence", "tip_splitting", "tip_merging", "tip_shielding", "side_branch", "detachment",
                     "planar_front", "front_roughening", "numerical_artifact", "other"]
@@ -28,19 +28,39 @@ INTERFACE_TYPES = {"tip_emergence", "tip_splitting", "tip_merging", "tip_shieldi
 
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str = Field(description="E1, E2, ...")
+    id: str = Field(max_length=8, description="E1, E2, ...")
     type: EventType
     frame: int = Field(description="frame index from the frame table where the event is first visible")
     x: float = Field(ge=0, le=1000, description="image x, 0 = left edge (electrode), 1000 = right edge")
     y: float = Field(ge=0, le=1000, description="image y, 0 = top edge, 1000 = bottom edge")
-    description: str
+    description: str = Field(max_length=200, description="one sentence")
     confidence: int = Field(ge=1, le=5)
 
 
 class Observation(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    events: List[Event]
-    narrative: str = Field(description="how the deposit evolves, in time order, citing event ids")
+    events: List[Event] = Field(max_length=12)
+    narrative: str = Field(max_length=800, description="how the deposit evolves, in time order, citing event ids")
+
+
+def lenient(data):
+    """Keep the valid events of an answer (clipped to the schema already) and number them E1, E2, ...
+    Returns (Observation or None, error text listing what was dropped)."""
+    if not isinstance(data, dict) or not isinstance(data.get("events"), list):
+        return None, "missing events list"
+    kept, dropped = [], []
+    for k, e in enumerate(data["events"]):
+        try:
+            kept.append(Event.model_validate({**e, "id": "E0"} if isinstance(e, dict) else e))
+        except ValidationError as err:
+            dropped.append(f"event {k + 1}: {str(err).splitlines()[1:3]}")
+    for k, e in enumerate(kept, 1):
+        e.id = f"E{k}"
+    try:
+        obs = Observation(events=kept, narrative=str(data.get("narrative", ""))[:800])
+    except ValidationError as err:
+        return None, str(err)[:1500]
+    return obs, ("; ".join(dropped) or None)
 
 
 PROMPT = """You are watching a phase-field simulation of lithium electrodeposition. Each image is the order parameter
@@ -57,15 +77,23 @@ tip_shielding (a finger stops advancing behind its neighbours), side_branch, det
 electrode), planar_front (the front is flat), front_roughening (a flat front becomes wavy), numerical_artifact
 (something that looks unphysical: blurred or half-transparent deposit, speckles, stripes), other.
 Give each event a point as x, y from 0 to 1000 across the image (0, 0 = top-left corner; x = 1000 right edge,
-y = 1000 bottom edge) placed on the feature itself, e.g. on the tip. Only report what is visible; fewer correct
-events are better than many guesses. Write the text fields in {lang}."""
+y = 1000 bottom edge) placed ON the feature itself, e.g. on the tip of the protrusion. Do not use the image
+center as a default: the point is checked against the simulation. Only report what is visible; fewer correct
+events are better than many guesses. Number events E1, E2, ...; description: one short sentence; narrative: at
+most four sentences. Write the text fields in {lang}."""
 
 
 def observe(qwen, case, model, frames, lang="English", size=512):
     images = [case.render(i, "eta", size=size) for i in frames]
     table = "\n".join(f"  image {k + 1}: frame {i}, t = {case.times[i]:.6g} ms" for k, i in enumerate(frames))
     prompt = PROMPT.format(Lx=case.domain_um[0], Ly=case.domain_um[1], n=len(frames), table=table, lang=lang)
-    answer, _ = qwen.ask(model, prompt, images, Observation, think=False, tag="observer", num_predict=6144)
+    def parse(data):
+        obs, note = lenient(data)
+        if obs is not None and note:
+            qwen.record({"tag": "observer", "dropped_events": note})
+        return (obs, None) if obs is not None else (None, note)
+    answer, _ = qwen.ask(model, prompt, images, Observation, think=False, tag="observer", parse=parse,
+                         num_predict=4096)
     return answer
 
 
@@ -84,7 +112,8 @@ def verify(case, lab, obs, frames, tol_um=8.0, window_um=15.0):
         nxt = frames[k + 1] if k + 1 < len(frames) else None
         row, col = case.to_grid(ev.x, ev.y)
         x_um, y_um = case.um(row, col)
-        rec.update(frame_used=i, x_um=x_um, y_um=y_um)
+        # a point at the image center is often a default rather than a located feature
+        rec.update(frame_used=i, x_um=x_um, y_um=y_um, at_center=bool(abs(ev.x - 500) < 15 and abs(ev.y - 500) < 15))
         ev_ = {}
         d_int = float(case.sample(case.interface_distance(i), row, col)[0])
         ev_["interface_distance_um"] = d_int

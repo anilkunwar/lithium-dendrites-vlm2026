@@ -24,7 +24,7 @@ N_ROWS = 8
 
 class Forecast(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reasoning: str
+    reasoning: str = Field(max_length=1000)
     front_x: List[float] = Field(description=f"{N_ROWS} image x values (0..1000) of the front on the marked rows, top to bottom")
     n_tips: int = Field(ge=0)
     morphology: Literal["uniform", "transitional", "dendritic"]
@@ -38,7 +38,7 @@ class Point(BaseModel):
 
 class HiddenGuess(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    reasoning: str
+    reasoning: str = Field(max_length=1000)
     lowest_c: Point
     strongest_field: Point
 

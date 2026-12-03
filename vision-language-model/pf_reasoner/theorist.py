@@ -45,20 +45,20 @@ class Test(BaseModel):
 
 class Hypothesis(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    id: str = Field(description="H1, H2, ...")
+    id: str = Field(max_length=8, description="H1, H2, ...")
     event_ids: List[str]
     mechanism: Mechanism
-    statement: str = Field(description="the causal claim")
-    prediction: str = Field(description="what must be measured if the claim is true, in words")
+    statement: str = Field(max_length=300, description="the causal claim, one or two sentences")
+    prediction: str = Field(max_length=300, description="what must be measured if the claim is true, in words")
     test: Test
-    cites: List[str] = Field(description="probe ids (M..) that motivated the hypothesis")
+    cites: List[str] = Field(max_length=10, description="probe ids (M..) that motivated the hypothesis")
 
 
 class Theory(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    hypotheses: List[Hypothesis]
-    summary: str = Field(description="the growth story of this case, citing H and M ids")
-    open_questions: List[str]
+    hypotheses: List[Hypothesis] = Field(max_length=16)
+    summary: str = Field(max_length=1500, description="the growth story of this case, citing H and M ids")
+    open_questions: List[str] = Field(max_length=6)
 
 
 MECHANISMS = """ion_depletion: Li+ is used up ahead of the front; protrusions reach fresher electrolyte (diffusion-limited
@@ -123,7 +123,7 @@ def check_theory(case, lab, ev_ids):
 
 
 def theorize(qwen, case, lab, model, events, shown, think=True, images=True, lang="English", extra="",
-             temperature=0.0, seed=None, max_calls=40, tag="theorist"):
+             temperature=None, seed=None, max_calls=40, tag="theorist"):
     kept = [e for e in events if e["status"] != "refuted"]
     ev_ids = {e["id"] for e in kept}
     ev_text = "\n".join(

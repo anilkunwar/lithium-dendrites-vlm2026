@@ -59,7 +59,7 @@ from scipy.stats import rankdata, spearmanr
 
 from features import observables
 from fields import DEFAULT_TEMPLATE, Case, read_template
-from qwen_client import Qwen, b64, submit_tool
+from qwen_client import add_args, b64, from_args, submit_tool
 
 REG_TARGETS = ("onset_time", "front_speed", "amp_growth_rate", "spacing", "n_tips_final", "amplitude_final",
                "length_ratio_final", "front_final")
@@ -96,6 +96,7 @@ def parse_args(argv=None):
     p.add_argument("--no-images", action="store_true", help="text-only reasoning model")
     p.add_argument("--max-calls", type=int, default=40)
     p.add_argument("--lang", default="English")
+    add_args(p, instruct=False)
     a = p.parse_args(argv)
     root = os.path.join(a.data, "summary", "laws")
     a.output = a.output or os.path.join(root, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
@@ -324,8 +325,8 @@ class Fitter:
 class Law(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fit_id: str = Field(description="id (F..) returned by fit_law for this law")
-    statement: str = Field(description="the law in words, with its physical meaning")
-    physics: str = Field(description="derivation or mechanism behind the functional form")
+    statement: str = Field(max_length=400, description="the law in words, with its physical meaning")
+    physics: str = Field(max_length=800, description="derivation or mechanism behind the functional form")
     mechanism: Literal["ion_depletion", "field_focusing", "reaction_noise", "capillary_smoothing", "tip_competition",
                        "kinetic_limitation", "numerical_artifact", "empirical", "other"]
     cites: List[str] = Field(description="other fit ids compared with it")
@@ -333,9 +334,9 @@ class Law(BaseModel):
 
 class Distillation(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    laws: List[Law]
-    rejected_ideas: List[str] = Field(description="forms that were tried and failed, with fit ids")
-    summary: str
+    laws: List[Law] = Field(max_length=6)
+    rejected_ideas: List[str] = Field(max_length=10, description="forms that were tried and failed, with fit ids")
+    summary: str = Field(max_length=1500)
 
 
 PROMPT = """You look for physical laws in a set of phase-field simulations of lithium electrodeposition (electrode at
@@ -605,7 +606,8 @@ def main(argv=None):
                    jpg_size=a.jpg_size).domain_um
         prompt = PROMPT.format(Lx=dom[0], Ly=dom[1], n_fit=len(s.fit_names), summary=summary,
                                consts=", ".join(sorted(consts)), laws_note=laws_note, images_note=note, lang=a.lang)
-        qwen = Qwen(a.host, a.timeout, a.num_ctx, os.path.join(a.output, "transcript.jsonl"))
+        qwen = from_args(a, os.path.join(a.output, "transcript.jsonl"))
+        qwen.check_models([a.reason_model])
         msgs = [{"role": "user", "content": prompt, **({"images": b64(images)} if images else {})}]
 
         def check(d):

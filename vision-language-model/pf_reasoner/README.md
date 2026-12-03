@@ -89,6 +89,19 @@ prediction: hypothesis supported, rival supported, both fit (not separated) or n
 what was learned from the side-by-side images and the code checks (`--no-qwen` skips it). Output:
 `evaluation.md`, `evaluation.json`, `X*_<case>.png`.
 
+## Ollama robustness (`qwen_client.py`)
+
+- Every script first checks that its models are installed (`ollama list`) and stops with a clear message if not.
+- Sampling follows Qwen's recommendations instead of greedy decoding, which looped until the output limit
+  (instruct: temperature 0.7, top_p 0.8, top_k 20, presence_penalty 1.5; thinking: temperature 0.6, top_p 0.95,
+  top_k 20). `--temperature` / `--reason-temperature` change them; `--samples K` uses seeds 0..K-1.
+- All text fields have length limits in the schemas. Answers are clipped to the schema before validation, and the
+  clips are logged in `transcript.jsonl` (`clipped`, `parse_error`). The observer keeps the valid events of an answer
+  and renumbers them. A cut-off (`done_reason` "length") or invalid answer is retried once with the error.
+- HTTP 5xx and timeouts are retried (`--retries`). Before switching models, the others are unloaded so two large
+  models do not share the GPU (`--no-unload` keeps them; `--keep-alive` sets how long a model stays loaded).
+- Event points at the image center (a common default instead of a located feature) are counted in the report.
+
 ## Probes (`probes.py`)
 
 All on the npy fields (um, ms, c / c_0, V, V/m, A/m^2); every call gets an id M.. and is saved in `probes.json`.

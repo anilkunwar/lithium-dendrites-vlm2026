@@ -6,6 +6,17 @@ Qwen3 / Qwen3-VL features used here:
   follow tool schemas more reliably than a `format` schema).
 - images: several frames in one message, each named in the text with its frame index and time (Ollama has no
   video input, so the time order is given in words).
+
+Robustness:
+- Sampling follows Qwen's recommendations instead of greedy decoding, which can loop until num_predict (one
+  observer description ran to 28k characters): instruct temperature 0.7, top_p 0.8, top_k 20, presence_penalty
+  1.5; thinking temperature 0.6, top_p 0.95, top_k 20. Set per role with the scripts' --temperature options.
+- Text fields carry maxLength in the schemas; answers are clipped to the schema (long strings cut, numbers
+  clipped to their range, integers rounded, long lists cut) before validation, and every clip is logged.
+- A truncated (done_reason "length") or invalid answer is retried once with the error in the prompt.
+- HTTP 5xx and timeouts are retried with a pause; a missing model gives a clear error (check_models).
+- unload_others: before using a model, other loaded models are unloaded, so two large models do not compete for
+  GPU memory.
 """
 
 from __future__ import annotations
@@ -14,9 +25,13 @@ import base64
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 
 from pydantic import BaseModel, ValidationError
+
+SAMPLING = {"instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+            "thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
 
 
 def inline_refs(schema):
@@ -44,19 +59,115 @@ def b64(images):
 
 
 def parse_json(text):
-    """JSON object from a reply that may wrap it in a code fence or text."""
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S) or re.search(r"(\{.*\})", text, re.S)
-    return json.loads(m.group(1)) if m else None
+    """JSON object from a reply that may wrap it in a code fence or text (None if there is none)."""
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text or "", re.S) or re.search(r"(\{.*\})", text or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return None
+
+
+def clip_to_schema(data, schema, path="", log=None):
+    """Bring data inside an inlined JSON schema: cut strings to maxLength and lists to maxItems, round integers,
+    clip numbers to minimum / maximum. Changes are appended to log as text."""
+    log = [] if log is None else log
+    if "anyOf" in schema:
+        if data is None:
+            return data
+        branch = next((s for s in schema["anyOf"] if s.get("type") != "null"), {})
+        return clip_to_schema(data, branch, path, log)
+    t = schema.get("type")
+    if t == "object" and isinstance(data, dict):
+        props = schema.get("properties", {})
+        return {k: clip_to_schema(v, props[k], f"{path}.{k}", log) if k in props else v for k, v in data.items()}
+    if t == "array" and isinstance(data, list):
+        n = schema.get("maxItems")
+        if n is not None and len(data) > n:
+            log.append(f"{path}: {len(data)} items cut to {n}")
+            data = data[:n]
+        return [clip_to_schema(v, schema.get("items", {}), f"{path}[{i}]", log) for i, v in enumerate(data)]
+    if t == "string" and isinstance(data, str):
+        n = schema.get("maxLength")
+        if n is not None and len(data) > n:
+            log.append(f"{path}: {len(data)} characters cut to {n}")
+            return data[:n]
+        return data
+    if t in ("integer", "number") and isinstance(data, (int, float)) and not isinstance(data, bool):
+        v = data
+        if t == "integer" and v != int(v):
+            v = int(round(v))
+        lo, hi = schema.get("minimum"), schema.get("maximum")
+        if lo is not None and v < lo:
+            v = lo
+        if hi is not None and v > hi:
+            v = hi
+        if v != data:
+            log.append(f"{path}: {data} -> {v}")
+        return v
+    return data
 
 
 class Qwen:
-    def __init__(self, host="http://127.0.0.1:11434", timeout=900, num_ctx=32768, log_path=None):
+    def __init__(self, host="http://127.0.0.1:11434", timeout=900, num_ctx=32768, log_path=None, sampling=None,
+                 retries=2, keep_alive="10m", unload_others=True):
         self.host, self.timeout, self.num_ctx, self.log_path = host.rstrip("/"), timeout, num_ctx, log_path
+        self.sampling = {k: dict(v) for k, v in SAMPLING.items()}
+        for k, v in (sampling or {}).items():
+            self.sampling[k].update({kk: vv for kk, vv in v.items() if vv is not None})
+        self.retries, self.keep_alive, self.unload_others = retries, keep_alive, unload_others
+        self.current = None
 
-    def chat(self, model, messages, think=None, tools=None, fmt=None, temperature=0.0, num_predict=8192,
-             seed=None, tag=""):
-        body = {"model": model, "messages": messages, "stream": False,
-                "options": {"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": num_predict}}
+    # ------------------------------------------------------------ server
+    def request(self, path, body=None, timeout=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(f"{self.host}{path}", data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+            return json.loads(r.read())
+
+    def installed(self):
+        names = set()
+        for m in self.request("/api/tags", timeout=30).get("models", []):
+            n = m.get("name") or m.get("model", "")
+            names |= {n, n[:-7] if n.endswith(":latest") else n + ":latest"}
+        return names
+
+    def check_models(self, models):
+        """Stop with a clear message if a model is not installed on the server."""
+        try:
+            have = self.installed()
+        except (urllib.error.URLError, OSError) as e:
+            raise SystemExit(f"cannot reach Ollama at {self.host} ({e}); start it with `ollama serve`")
+        missing = sorted({m for m in models if m} - have)
+        if missing:
+            raise SystemExit(f"model(s) not installed on {self.host}: {', '.join(missing)}. Install with "
+                             f"`ollama pull <name>` or choose installed ones (`ollama list`).")
+
+    def use(self, model):
+        """Unload the other loaded models before switching (frees GPU memory for this one)."""
+        if not self.unload_others or model == self.current:
+            return
+        try:
+            loaded = [m.get("name") or m.get("model") for m in self.request("/api/ps", timeout=30).get("models", [])]
+            for m in loaded:
+                if m and m != model and m != f"{model}:latest":
+                    self.request("/api/generate", {"model": m, "keep_alive": 0}, timeout=120)
+        except (urllib.error.URLError, OSError):
+            pass  # unloading is an optimization only
+        self.current = model
+
+    # ------------------------------------------------------------ chat
+    def chat(self, model, messages, think=None, tools=None, fmt=None, num_predict=8192, seed=None, tag="", **opts):
+        self.use(model)
+        sampling = dict(self.sampling["thinking" if think else "instruct"])
+        sampling.update({k: v for k, v in opts.items() if v is not None})
+        body = {"model": model, "messages": messages, "stream": False, "keep_alive": self.keep_alive,
+                "options": {**sampling, "num_ctx": self.num_ctx, "num_predict": num_predict}}
         if seed is not None:
             body["options"]["seed"] = seed
         if think is not None:
@@ -65,17 +176,32 @@ class Qwen:
             body["tools"] = tools
         if fmt is not None:
             body["format"] = fmt
-        req = urllib.request.Request(f"{self.host}/api/chat", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
-            raw = json.loads(r.read())
+        for attempt in range(self.retries + 1):
+            try:
+                raw = self.request("/api/chat", body)
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode(errors="replace")[:500]
+                if e.code == 404:
+                    raise SystemExit(f"Ollama 404 for model {model!r}: {detail}. Install it with `ollama pull {model}` "
+                                     "or pass an installed model name.")
+                self.record({"tag": tag, "model": model, "error": f"HTTP {e.code}: {detail}", "attempt": attempt})
+                if e.code < 500 or attempt == self.retries:
+                    raise
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                self.record({"tag": tag, "model": model, "error": str(e), "attempt": attempt})
+                if attempt == self.retries:
+                    raise
+            time.sleep(10 * (attempt + 1))
         msg = raw.get("message", {})
+        msg["done_reason"] = raw.get("done_reason")
         self.record({"tag": tag, "model": model, "think": think, "seconds": round(time.time() - t0, 1),
+                     "options": body["options"],
                      "last_request": [{**m, "images": len(m["images"])} if m.get("images") else m
                                       for m in messages[-2:]],
                      "thinking": msg.get("thinking", ""), "content": msg.get("content", ""),
-                     "tool_calls": msg.get("tool_calls", []),
+                     "tool_calls": msg.get("tool_calls", []), "done_reason": raw.get("done_reason"),
                      "eval_count": raw.get("eval_count"), "prompt_eval_count": raw.get("prompt_eval_count")})
         return msg
 
@@ -84,18 +210,40 @@ class Qwen:
             with open(self.log_path, "a") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
-    def ask(self, model, prompt, images, schema: type[BaseModel], think=None, tag="", **kw):
-        """One structured request (format = schema); returns (answer or None, message)."""
-        msgs = [{"role": "user", "content": prompt, **({"images": b64(images)} if images else {})}]
-        msg = self.chat(model, msgs, think=think, fmt=schema.model_json_schema(), tag=tag, **kw)
-        try:
-            return schema.model_validate_json(msg.get("content", "")), msg
-        except ValidationError:
-            data = parse_json(msg.get("content", ""))
-            try:
-                return (schema.model_validate(data) if data else None), msg
-            except ValidationError:
-                return None, msg
+    def ask(self, model, prompt, images, schema: type[BaseModel], think=None, tag="", parse=None, tries=2, **kw):
+        """One structured request (format = schema). parse(data) -> (answer or None, error) replaces plain schema
+        validation (after clipping). A truncated or invalid answer is retried with the error in the prompt.
+        Returns (answer or None, last message)."""
+        fmt = schema.model_json_schema()
+        inlined = inline_refs(schema.model_json_schema())
+        note, msg = "", {}
+        for k in range(tries):
+            msgs = [{"role": "user", "content": prompt + note, **({"images": b64(images)} if images else {})}]
+            msg = self.chat(model, msgs, think=think, fmt=fmt, tag=f"{tag}" if k == 0 else f"{tag}_retry{k}", **kw)
+            content = msg.get("content", "")
+            if msg.get("done_reason") == "length":
+                error = f"the answer was cut off after {len(content)} characters (output limit)"
+            else:
+                data = parse_json(content)
+                if data is None:
+                    error = "the answer is not valid JSON"
+                else:
+                    clips = []
+                    data = clip_to_schema(data, inlined, log=clips)
+                    if parse:
+                        answer, error = parse(data)
+                    else:
+                        try:
+                            answer, error = schema.model_validate(data), None
+                        except ValidationError as e:
+                            answer, error = None, str(e)[:1500]
+                    self.record({"tag": tag, "clipped": clips, "parse_error": error})
+                    if answer is not None:
+                        return answer, msg
+            self.record({"tag": tag, "invalid": error, "attempt": k})
+            note = (f"\n\nYour previous answer was rejected: {error}. Answer again with valid JSON. Keep every text "
+                    "field to one or two short sentences.")
+        return None, msg
 
     def session(self, model, messages, tools, dispatch, submit_name, schema: type[BaseModel], think=True,
                 max_turns=30, max_calls=40, check=None, tag="", **kw):
@@ -104,6 +252,7 @@ class Qwen:
         check(answer) -> list of problems; if not empty, they are sent back once per turn for a correction.
         Returns (answer or None, thinking texts)."""
         thoughts, calls = [], 0
+        inlined = inline_refs(schema.model_json_schema())
         for turn in range(max_turns):
             offered = tools if calls < max_calls else [t for t in tools if t["function"]["name"] == submit_name]
             msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}", **kw)
@@ -113,12 +262,16 @@ class Qwen:
             messages.append({"role": "assistant", "content": msg.get("content", ""),
                              **({"tool_calls": tcs} if tcs else {})})
             if not tcs:
+                if msg.get("done_reason") == "length":
+                    messages.append({"role": "user", "content": "Your answer was cut off (output limit). Be brief: "
+                                     f"call a probe, or call {submit_name} with short text fields."})
+                    continue
                 data = parse_json(msg.get("content", "") or "")
                 if data is not None:
-                    tcs_answer = self._validate(schema, data, check)
-                    if tcs_answer[0] is not None:
-                        return tcs_answer[0], thoughts
-                    messages.append({"role": "user", "content": f"Not accepted: {tcs_answer[1]}. Call {submit_name}."})
+                    answer, problem = self._validate(schema, inlined, data, check, tag)
+                    if answer is not None:
+                        return answer, thoughts
+                    messages.append({"role": "user", "content": f"Not accepted: {problem}. Call {submit_name}."})
                 else:
                     messages.append({"role": "user", "content": f"Call a probe, or call {submit_name} with your answer."})
                 continue
@@ -131,7 +284,7 @@ class Qwen:
                     except json.JSONDecodeError:
                         args = {}
                 if name == submit_name:
-                    answer, problem = self._validate(schema, args, check)
+                    answer, problem = self._validate(schema, inlined, args, check, tag)
                     if answer is not None:
                         return answer, thoughts
                     result = {"accepted": False, "problems": problem}
@@ -148,11 +301,33 @@ class Qwen:
                 messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result, ensure_ascii=False)})
         return None, thoughts
 
-    @staticmethod
-    def _validate(schema, data, check):
+    def _validate(self, schema, inlined, data, check, tag):
+        clips = []
+        data = clip_to_schema(data, inlined, log=clips)
         try:
             answer = schema.model_validate(data)
         except ValidationError as e:
+            self.record({"tag": tag, "clipped": clips, "parse_error": str(e)[:1500]})
             return None, str(e)[:2000]
         problems = check(answer) if check else []
+        self.record({"tag": tag, "clipped": clips, "parse_error": problems or None})
         return (answer, None) if not problems else (None, problems)
+
+
+def add_args(p, instruct=True, thinking=True):
+    """Common Ollama options of the scripts."""
+    if instruct:
+        p.add_argument("--temperature", type=float, help=f"instruct sampling temperature (default {SAMPLING['instruct']['temperature']})")
+    if thinking:
+        p.add_argument("--reason-temperature", type=float,
+                       help=f"thinking sampling temperature (default {SAMPLING['thinking']['temperature']})")
+    p.add_argument("--retries", type=int, default=2, help="retries after an HTTP 5xx or timeout")
+    p.add_argument("--keep-alive", default="10m", help="how long Ollama keeps a model loaded")
+    p.add_argument("--no-unload", action="store_true", help="do not unload other models before switching")
+
+
+def from_args(a, log_path):
+    return Qwen(a.host, a.timeout, a.num_ctx, log_path,
+                sampling={"instruct": {"temperature": getattr(a, "temperature", None)},
+                          "thinking": {"temperature": getattr(a, "reason_temperature", None)}},
+                retries=a.retries, keep_alive=a.keep_alive, unload_others=not a.no_unload)
