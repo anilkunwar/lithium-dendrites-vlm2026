@@ -59,7 +59,7 @@ from scipy.stats import rankdata, spearmanr
 
 from features import observables
 from fields import DEFAULT_TEMPLATE, Case, read_template
-from qwen_client import add_args, b64, from_args, submit_tool
+from qwen_client import OllamaError, add_args, b64, from_args, submit_tool
 
 REG_TARGETS = ("onset_time", "front_speed", "amp_growth_rate", "spacing", "n_tips_final", "amplitude_final",
                "length_ratio_final", "front_final")
@@ -90,7 +90,7 @@ def parse_args(argv=None):
     p.add_argument("--no-qwen", action="store_true")
     p.add_argument("--host", default="http://127.0.0.1:11434")
     p.add_argument("--timeout", type=int, default=900)
-    p.add_argument("--num-ctx", type=int, default=32768)
+    p.add_argument("--num-ctx", type=int, default=65536)
     p.add_argument("--reason-model", default="qwen3-vl:30b-a3b-thinking")
     p.add_argument("--no-think", action="store_true")
     p.add_argument("--no-images", action="store_true", help="text-only reasoning model")
@@ -618,7 +618,7 @@ def main(argv=None):
             answer, thoughts = qwen.session(a.reason_model, msgs, s.tools() + [submit_tool(
                 "submit_laws", Distillation, "Submit the laws (fit ids from fit_law).")], s.dispatch, "submit_laws",
                 Distillation, think=not a.no_think, max_calls=a.max_calls, check=check, tag="laws")
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (urllib.error.URLError, TimeoutError, OllamaError) as e:
             print(f"[WARN] Ollama request failed: {e}")
         if answer:
             for law in answer.laws:

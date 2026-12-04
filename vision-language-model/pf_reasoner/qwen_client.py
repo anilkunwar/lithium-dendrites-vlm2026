@@ -14,7 +14,12 @@ Robustness:
 - Text fields carry maxLength in the schemas; answers are clipped to the schema (long strings cut, numbers
   clipped to their range, integers rounded, long lists cut) before validation, and every clip is logged.
 - A truncated (done_reason "length") or invalid answer is retried once with the error in the prompt.
-- HTTP 5xx and timeouts are retried with a pause; a missing model gives a clear error (check_models).
+- HTTP 5xx and timeouts are retried with a pause; a missing model gives a clear error (check_models); other
+  HTTP errors raise OllamaError with Ollama's own message.
+- Tool loops keep the context bounded: tool results enter the history cut to TOOL_CHARS (the full result stays in
+  the probe log under its id), validation errors to ERROR_CHARS; above COMPRESS of num_ctx older tool results are
+  shortened to one line, above SUBMIT_ONLY only the submit tool is offered; if Ollama still reports a context
+  overflow, the history is compressed further and the turn retried once.
 - unload_others: before using a model, other loaded models are unloaded, so two large models do not compete for
   GPU memory.
 """
@@ -30,8 +35,19 @@ import urllib.request
 
 from pydantic import BaseModel, ValidationError
 
+TOOL_CHARS, ERROR_CHARS, SHORT_CHARS = 1500, 800, 160
+COMPRESS, SUBMIT_ONLY = 0.70, 0.85  # fractions of num_ctx used by the last prompt
+
 SAMPLING = {"instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
             "thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}}
+
+
+class OllamaError(RuntimeError):
+    """A request Ollama rejected (not retried); the message is Ollama's."""
+
+
+class ContextFull(OllamaError):
+    pass
 
 
 def inline_refs(schema):
@@ -71,6 +87,26 @@ def parse_json(text):
         return json.loads(m.group(1))
     except json.JSONDecodeError:
         return None
+
+
+def cut(x, n):
+    x = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+    return x if len(x) <= n else x[:n] + " ..."
+
+
+def estimate_tokens(messages, image_tokens=400):
+    """Rough upper estimate of the prompt size: ~3 characters per token, plus each image."""
+    chars = sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls", []))) for m in messages)
+    return chars / 3 + image_tokens * sum(len(m.get("images", [])) for m in messages)
+
+
+def tool_text(result, n):
+    """Tool result for the history, at most n characters; the id points to the full result in the probe log."""
+    text = json.dumps(result, ensure_ascii=False)
+    if len(text) <= n:
+        return text
+    rid = result.get("id") if isinstance(result, dict) else None
+    return text[:n] + f" ...(cut; full result: {rid or 'in the log'})"
 
 
 def clip_to_schema(data, schema, path="", log=None):
@@ -114,7 +150,7 @@ def clip_to_schema(data, schema, path="", log=None):
 
 
 class Qwen:
-    def __init__(self, host="http://127.0.0.1:11434", timeout=900, num_ctx=32768, log_path=None, sampling=None,
+    def __init__(self, host="http://127.0.0.1:11434", timeout=900, num_ctx=65536, log_path=None, sampling=None,
                  retries=2, keep_alive="10m", unload_others=True):
         self.host, self.timeout, self.num_ctx, self.log_path = host.rstrip("/"), timeout, num_ctx, log_path
         self.sampling = {k: dict(v) for k, v in SAMPLING.items()}
@@ -187,8 +223,10 @@ class Qwen:
                     raise SystemExit(f"Ollama 404 for model {model!r}: {detail}. Install it with `ollama pull {model}` "
                                      "or pass an installed model name.")
                 self.record({"tag": tag, "model": model, "error": f"HTTP {e.code}: {detail}", "attempt": attempt})
+                if "exceed" in detail and "context" in detail:
+                    raise ContextFull(f"{model}: {detail}")
                 if e.code < 500 or attempt == self.retries:
-                    raise
+                    raise OllamaError(f"HTTP {e.code} from {model} ({tag}): {detail}")
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 self.record({"tag": tag, "model": model, "error": str(e), "attempt": attempt})
                 if attempt == self.retries:
@@ -196,6 +234,7 @@ class Qwen:
             time.sleep(10 * (attempt + 1))
         msg = raw.get("message", {})
         msg["done_reason"] = raw.get("done_reason")
+        msg["prompt_eval_count"] = raw.get("prompt_eval_count")
         self.record({"tag": tag, "model": model, "think": think, "seconds": round(time.time() - t0, 1),
                      "options": body["options"],
                      "last_request": [{**m, "images": len(m["images"])} if m.get("images") else m
@@ -251,16 +290,38 @@ class Qwen:
 
         check(answer) -> list of problems; if not empty, they are sent back once per turn for a correction.
         Returns (answer or None, thinking texts)."""
-        thoughts, calls = [], 0
+        thoughts, calls, submit_only, told = [], 0, False, False
         inlined = inline_refs(schema.model_json_schema())
         for turn in range(max_turns):
-            offered = tools if calls < max_calls else [t for t in tools if t["function"]["name"] == submit_name]
-            msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}", **kw)
+            offered = tools if (calls < max_calls and not submit_only) else \
+                [t for t in tools if t["function"]["name"] == submit_name]
+            try:
+                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}", **kw)
+            except ContextFull:
+                # compress everything but the last two tool results, offer only the submit tool, retry once
+                self.compress(messages, keep=2, chars=SHORT_CHARS // 2)
+                submit_only = True
+                messages.append({"role": "user", "content": f"The context is full. Call {submit_name} now with "
+                                 "what you have measured."})
+                offered = [t for t in tools if t["function"]["name"] == submit_name]
+                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}_retry", **kw)
+            # prompt_eval_count leaves out a prefix reused from Ollama's cache, so also estimate from the text
+            used = max(msg.get("prompt_eval_count") or 0, estimate_tokens(messages)) / self.num_ctx
+            if used > COMPRESS:
+                n = self.compress(messages, keep=4, chars=SHORT_CHARS)
+                if n:
+                    self.record({"tag": tag, "context": f"{used:.0%} of num_ctx; {n} tool results shortened"})
+            if used > SUBMIT_ONLY:
+                submit_only = True
             if msg.get("thinking"):
                 thoughts.append(msg["thinking"])
             tcs = msg.get("tool_calls") or []
             messages.append({"role": "assistant", "content": msg.get("content", ""),
                              **({"tool_calls": tcs} if tcs else {})})
+            if submit_only and not told:
+                messages.append({"role": "user", "content": f"The context is nearly full: no more probes. Call "
+                                 f"{submit_name} with what you have measured."})
+                told = True
             if not tcs:
                 if msg.get("done_reason") == "length":
                     messages.append({"role": "user", "content": "Your answer was cut off (output limit). Be brief: "
@@ -271,7 +332,8 @@ class Qwen:
                     answer, problem = self._validate(schema, inlined, data, check, tag)
                     if answer is not None:
                         return answer, thoughts
-                    messages.append({"role": "user", "content": f"Not accepted: {problem}. Call {submit_name}."})
+                    messages.append({"role": "user", "content": f"Not accepted: {cut(problem, ERROR_CHARS)}. "
+                                     f"Call {submit_name}."})
                 else:
                     messages.append({"role": "user", "content": f"Call a probe, or call {submit_name} with your answer."})
                 continue
@@ -287,9 +349,9 @@ class Qwen:
                     answer, problem = self._validate(schema, inlined, args, check, tag)
                     if answer is not None:
                         return answer, thoughts
-                    result = {"accepted": False, "problems": problem}
-                elif calls >= max_calls:
-                    result = {"error": f"probe budget ({max_calls}) used; call {submit_name} now"}
+                    result = {"accepted": False, "problems": cut(problem, ERROR_CHARS)}
+                elif calls >= max_calls or submit_only:
+                    result = {"error": f"no more probes; call {submit_name} now"}
                 else:
                     calls += 1
                     try:
@@ -298,8 +360,20 @@ class Qwen:
                         result = {"error": f"{type(e).__name__}: {e}"}
                     if calls == max_calls:
                         result = {**result, "budget": f"last probe; call {submit_name} next"}
-                messages.append({"role": "tool", "tool_name": name, "content": json.dumps(result, ensure_ascii=False)})
+                messages.append({"role": "tool", "tool_name": name, "content": tool_text(result, TOOL_CHARS)})
         return None, thoughts
+
+    @staticmethod
+    def compress(messages, keep, chars):
+        """Shorten all but the last `keep` tool messages to `chars` characters; returns how many changed."""
+        idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        n = 0
+        for i in idx[:max(0, len(idx) - keep)]:
+            c = messages[i]["content"]
+            if len(c) > chars:
+                messages[i] = {**messages[i], "content": c[:chars] + " ...(shortened)"}
+                n += 1
+        return n
 
     def _validate(self, schema, inlined, data, check, tag):
         clips = []

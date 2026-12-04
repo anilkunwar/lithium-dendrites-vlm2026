@@ -100,6 +100,10 @@ what was learned from the side-by-side images and the code checks (`--no-qwen` s
   and renumbers them. A cut-off (`done_reason` "length") or invalid answer is retried once with the error.
 - HTTP 5xx and timeouts are retried (`--retries`). Before switching models, the others are unloaded so two large
   models do not share the GPU (`--no-unload` keeps them; `--keep-alive` sets how long a model stays loaded).
+- Tool loops keep their context bounded (default `--num-ctx 65536`): each tool result enters the history cut to
+  1500 characters (the full result stays in `probes.json` under its M id); above 70 % of the context older results
+  are shortened, above 85 % only the submit tool is offered; on a context overflow the history is compressed and
+  the turn retried once. Ollama's error text is printed when a request is rejected.
 - Event points at the image center (a common default instead of a located feature) are counted in the report.
 
 ## Probes (`probes.py`)

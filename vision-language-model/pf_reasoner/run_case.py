@@ -43,7 +43,7 @@ from critic import review
 from fields import DEFAULT_TEMPLATE, Case
 from observer import Observation, observe, verify
 from probes import Lab
-from qwen_client import add_args, from_args
+from qwen_client import OllamaError, add_args, from_args
 from theorist import Theory, agreement, judge, standing, theorize
 
 STAGES = ("observe", "theorize", "critique", "forecast", "hidden")
@@ -58,7 +58,7 @@ def parse_args(argv=None):
     # models
     p.add_argument("--host", default="http://127.0.0.1:11434")
     p.add_argument("--timeout", type=int, default=900)
-    p.add_argument("--num-ctx", type=int, default=32768)
+    p.add_argument("--num-ctx", type=int, default=65536)
     p.add_argument("--vision-model", default="qwen3-vl:30b-a3b-instruct", help="observer (instruct build)")
     p.add_argument("--reason-model", default="qwen3-vl:30b-a3b-thinking",
                    help="theorist and blind tests (thinking build; a text-only model needs --no-theorist-images "
@@ -359,7 +359,7 @@ def main(argv=None):
         if {"forecast", "hidden"} & set(a.stages):
             blind = run.blind(a.stages)
             run.forecast_plot(blind.get("forecast", []))
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (urllib.error.URLError, TimeoutError, OllamaError) as e:
         print(f"[WARN] Ollama request failed ({e}); finished stages are saved, rerun with --output {a.output}")
     finally:
         run.save({"args": vars(a), "shown": run.shown}, "run.json")

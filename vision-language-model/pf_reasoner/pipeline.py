@@ -64,7 +64,7 @@ def parse_args(argv=None):
     # models
     p.add_argument("--host", default="http://127.0.0.1:11434")
     p.add_argument("--timeout", type=int, default=900)
-    p.add_argument("--num-ctx", type=int, default=32768)
+    p.add_argument("--num-ctx", type=int, default=65536)
     p.add_argument("--vision-model", default="qwen3-vl:30b-a3b-instruct")
     p.add_argument("--reason-model", default="qwen3-vl:30b-a3b-thinking")
     p.add_argument("--no-think", action="store_true")

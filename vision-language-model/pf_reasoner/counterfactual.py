@@ -54,7 +54,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from features import measure
 from fields import DEFAULT_TEMPLATE, Case, read_template
 from probes import Lab
-from qwen_client import add_args, b64, from_args, submit_tool
+from qwen_client import OllamaError, add_args, b64, from_args, submit_tool
 
 # As in phase-field-model/generate_moose_simulation_files.py (not imported: it creates folders on import).
 PARAM_RANGES = {"POT_LEFT": (-0.45, -0.1), "Noise": (0.0, 0.9), "sigma": (0.3, 0.6), "width_elements": (5.0, 10.0)}
@@ -150,7 +150,7 @@ def parse_args(argv=None):
         q = sub.add_parser(name)
         q.add_argument("--host", default="http://127.0.0.1:11434")
         q.add_argument("--timeout", type=int, default=900)
-        q.add_argument("--num-ctx", type=int, default=32768)
+        q.add_argument("--num-ctx", type=int, default=65536)
         q.add_argument("--lang", default="English")
         q.add_argument("--jpg-size", type=int, default=256)
         q.add_argument("--domain-um", type=float, nargs=2)
@@ -504,7 +504,7 @@ def qwen_reading(a, plan, done, out):
             return None
         ans, _ = qwen.ask(
             a.vision_model, prompt, imgs, Reading, think=False, tag="cf_reading")
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (urllib.error.URLError, TimeoutError, OllamaError) as e:
         print(f"[WARN] Ollama request failed: {e}")
         return None
     return ans.model_dump() if ans else None
