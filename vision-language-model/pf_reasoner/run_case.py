@@ -72,6 +72,8 @@ def parse_args(argv=None):
     p.add_argument("--samples", type=int, default=1, help="theorist samples for self-consistency (seeds 0..K-1)")
     p.add_argument("--revise-rounds", type=int, default=1)
     p.add_argument("--max-calls", type=int, default=40, help="probe calls per theorist session")
+    p.add_argument("--max-events", type=int, default=6,
+                   help="events the theorist must explain with rival hypotheses (verified and most confident first)")
     p.add_argument("--forecast-at", type=float, nargs="+", default=[0.5, 0.75],
                    help="cuts as fractions of the shown frames")
     p.add_argument("--band-um", type=float, default=20.0, help="hidden-field test: electrolyte band near the deposit")
@@ -142,15 +144,15 @@ class Run:
             d = self.load(name)
             if d is None:
                 tag = f"theorist_s{s}"
-                ans, thoughts, _ = theorize(self.qwen, self.case, self.lab, a.reason_model, events, self.shown,
+                ans, thoughts, focus = theorize(self.qwen, self.case, self.lab, a.reason_model, events, self.shown,
                                             think=self.think, images=not a.no_theorist_images, lang=a.lang,
-                                            seed=s,
+                                            seed=s, max_events=a.max_events,
                                             max_calls=a.max_calls, tag=tag)
                 if ans is None:
-                    print(f"[WARN] theorist sample {s}: no valid answer")
+                    print(f"[WARN] theorist sample {s}: {self.qwen.last_failure}")
                     continue
                 rows = judge(self.lab, ans, tag)
-                d = {"theory": ans.model_dump(), "ledger": rows, "standing": standing(rows), "thinking": thoughts}
+                d = {"theory": ans.model_dump(), "ledger": rows, "standing": standing(rows), "thinking": thoughts, "focus_events": focus}
                 self.save(d, name)
             out.append(d)
         return out
@@ -181,14 +183,14 @@ class Run:
                          + json.dumps(rv["issues"], ensure_ascii=False) + "\nPrevious hypotheses with code verdicts:\n"
                          + json.dumps([{k: h[k] for k in ("id", "event_ids", "mechanism", "statement", "verdict")}
                                        for h in theory["ledger"]], ensure_ascii=False))
-                ans, thoughts, _ = theorize(self.qwen, self.case, self.lab, a.reason_model, events, self.shown,
+                ans, thoughts, focus = theorize(self.qwen, self.case, self.lab, a.reason_model, events, self.shown,
                                             think=self.think, images=not a.no_theorist_images, lang=a.lang,
-                                            extra=extra, max_calls=a.max_calls, tag=tag)
+                                            extra=extra, max_calls=a.max_calls, tag=tag, max_events=a.max_events)
                 if ans is None:
-                    print("[WARN] revision gave no valid answer; keeping the previous theory")
+                    print(f"[WARN] revision: {self.qwen.last_failure}; keeping the previous theory")
                     break
                 rows = judge(self.lab, ans, tag)
-                d = {"theory": ans.model_dump(), "ledger": rows, "standing": standing(rows), "thinking": thoughts,
+                d = {"theory": ans.model_dump(), "ledger": rows, "standing": standing(rows), "thinking": thoughts, "focus_events": focus,
                      "revision_of": "theory_s0.json" if r == 0 else f"theory_s0_r{r}.json"}
                 self.save(d, name)
             theory = d
@@ -281,6 +283,10 @@ class Run:
                 L.append(f"| {h['id']} | {', '.join(h['event_ids'])} | {h['mechanism']} | `{t['probe']}.{t['key']}` "
                          f"{t['op']} {rhs} | {tr.get('lhs')} ({tr.get('lhs_id')}) | **{h['verdict']}** | "
                          f"{'yes' if h['preregistered'] else 'no'} |")
+            if ev and theory.get("focus_events"):
+                rest = [e["id"] for e in ev["events"] if e["status"] != "refuted" and e["id"] not in theory["focus_events"]]
+                L += ["", f"Events the theorist had to explain: {', '.join(theory['focus_events'])}"
+                      + (f"; not analysed (beyond --max-events): {', '.join(rest)}" if rest else "")]
             L += ["", "Per event (mechanisms by test outcome):", ""]
             for e, s in theory["standing"].items():
                 L.append(f"- {e}: supported {s['supported'] or '-'}; refuted {s['refuted'] or '-'}; "

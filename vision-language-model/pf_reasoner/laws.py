@@ -620,6 +620,8 @@ def main(argv=None):
                 Distillation, think=not a.no_think, max_calls=a.max_calls, check=check, tag="laws")
         except (urllib.error.URLError, TimeoutError, OllamaError) as e:
             print(f"[WARN] Ollama request failed: {e}")
+        if answer is None and qwen.last_failure:
+            print(f"[WARN] {qwen.last_failure}")
         if answer:
             for law in answer.laws:
                 rec = s.fits[law.fit_id]

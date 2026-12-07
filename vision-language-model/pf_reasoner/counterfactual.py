@@ -328,7 +328,7 @@ def propose(a):
                                   think=not a.no_think, max_calls=a.max_calls,
                                   check=check_plan(case, params, a.n, case.times[-1]), tag="counterfactual")
     if plan is None:
-        raise SystemExit(f"no valid plan (see {out}/transcript.jsonl)")
+        raise SystemExit(f"no valid plan: {qwen.last_failure} (see {out}/transcript.jsonl)")
     params["_case"] = case.name
     written = []
     for k, x in enumerate(plan.experiments, 1):

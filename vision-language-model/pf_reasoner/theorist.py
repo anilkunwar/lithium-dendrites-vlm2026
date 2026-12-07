@@ -56,7 +56,7 @@ class Hypothesis(BaseModel):
 
 class Theory(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    hypotheses: List[Hypothesis] = Field(max_length=16)
+    hypotheses: List[Hypothesis] = Field(max_length=24)
     summary: str = Field(max_length=1500, description="the growth story of this case, citing H and M ids")
     open_questions: List[str] = Field(max_length=6)
 
@@ -89,8 +89,9 @@ Events seen by the vision model and checked by code:
 Candidate mechanisms:
 {mechanisms}
 
-Task. Measure with the probes (tool calls) and explain the {n_events} events above. For every event give at least
-two hypotheses with DIFFERENT mechanisms (a claim and its rival). Each hypothesis must state a test that code will
+Task. Measure with the probes (tool calls) and explain the events {focus}. For each of these give at least two
+hypotheses with DIFFERENT mechanisms (a claim and its rival); one hypothesis may cover several events. Other
+events are context; you may explain them too. Each hypothesis must state a test that code will
 run: one probe call, a numeric key of its result, and a comparison (e.g. tip_environment ... key E_ratio op > value
 1.5, or key depletion_tip op > rhs depletion_valley). A good test is one whose outcome would differ between the
 rival hypotheses. Prefer tests you state before measuring them; tests built from numbers you already saw count less.
@@ -98,7 +99,18 @@ Cite the probe ids (M..) you used. Treat refuted events as not having happened. 
 Write the text fields in {lang}.{extra}"""
 
 
-def check_theory(case, lab, ev_ids):
+STATUS_RANK = {"verified": 0, "partial": 1, "unverifiable": 2}
+
+
+def focus_events(events, max_events):
+    """The events the theorist must explain: not refuted, verified first, then partial, unverifiable; within a
+    status by confidence, then by frame."""
+    kept = [e for e in events if e["status"] != "refuted"]
+    kept.sort(key=lambda e: (STATUS_RANK.get(e["status"], 3), -e.get("confidence", 0), e["frame_used"]))
+    return [e["id"] for e in kept[:max_events]]
+
+
+def check_theory(case, lab, ev_ids, focus):
     def check(th):
         problems = []
         cover = collections.defaultdict(set)
@@ -115,17 +127,20 @@ def check_theory(case, lab, ev_ids):
             bad = [c for c in h.cites if c not in ids]
             if bad:
                 problems.append(f"{h.id}: cites unknown probe ids {bad}")
-        for e in ev_ids:
-            if len(cover[e]) < 2:
-                problems.append(f"event {e} needs hypotheses with at least two different mechanisms")
+        lacking = [f"{e} ({', '.join(sorted(cover[e])) or 'none'})" for e in focus if len(cover[e]) < 2]
+        if lacking:
+            problems.append("events still needing a rival hypothesis with a different mechanism (mechanisms so far): "
+                            + "; ".join(lacking))
         return problems
     return check
 
 
 def theorize(qwen, case, lab, model, events, shown, think=True, images=True, lang="English", extra="",
-             temperature=None, seed=None, max_calls=40, tag="theorist"):
+             temperature=None, seed=None, max_calls=40, tag="theorist", max_events=6):
+    """Returns (answer or None, thinking texts, focus event ids)."""
     kept = [e for e in events if e["status"] != "refuted"]
     ev_ids = {e["id"] for e in kept}
+    focus = focus_events(events, max_events)
     ev_text = "\n".join(
         f"  {e['id']} [{e['status']}] {e['type']} at frame {e['frame_used']} (t = {case.times[e['frame_used']]:.6g} ms), "
         f"x = {e['x_um']:.1f} um, y = {e['y_um']:.1f} um: {e['description']} (code: {e['reason']})" for e in events)
@@ -144,15 +159,14 @@ def theorize(qwen, case, lab, model, events, shown, think=True, images=True, lan
     prompt = PROMPT.format(Lx=case.domain_um[0], Ly=case.domain_um[1], params=json.dumps(case.params),
                            consts=json.dumps(consts), last=len(case) - 1, table=case.frame_table(shown), morph=morph,
                            events=ev_text or "  (none)", images_note=note, mechanisms=MECHANISMS,
-                           n_events=len(kept), lang=lang, extra=("\n\n" + extra) if extra else "")
+                           focus=", ".join(focus) or "(none)", lang=lang, extra=("\n\n" + extra) if extra else "")
     messages = [{"role": "user", "content": prompt, **({"images": b64(imgs)} if imgs else {})}]
     tools = lab.tools() + [submit_tool("submit_theory", Theory, "Submit the hypotheses with their tests.")]
     dispatch = lambda name, args: lab.call(name, args, source=tag)
-    seen_before = len(lab.log)
     answer, thoughts = qwen.session(model, messages, tools, dispatch, "submit_theory", Theory, think=think,
-                                    max_calls=max_calls, check=check_theory(case, lab, ev_ids), tag=tag,
+                                    max_calls=max_calls, check=check_theory(case, lab, ev_ids, focus), tag=tag,
                                     temperature=temperature, seed=seed)
-    return answer, thoughts, seen_before
+    return answer, thoughts, focus
 
 
 def judge(lab, theory, tag):

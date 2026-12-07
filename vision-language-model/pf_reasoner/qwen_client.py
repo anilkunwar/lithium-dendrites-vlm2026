@@ -158,6 +158,7 @@ class Qwen:
             self.sampling[k].update({kk: vv for kk, vv in v.items() if vv is not None})
         self.retries, self.keep_alive, self.unload_others = retries, keep_alive, unload_others
         self.current = None
+        self.last_failure = None  # why the last session gave no answer
 
     # ------------------------------------------------------------ server
     def request(self, path, body=None, timeout=None):
@@ -214,6 +215,8 @@ class Qwen:
             body["format"] = fmt
         t0 = time.time()
         for attempt in range(self.retries + 1):
+            if attempt and seed is not None:
+                body["options"]["seed"] = seed + 1000 * attempt  # the same seed would repeat the same failing output
             try:
                 raw = self.request("/api/chat", body)
                 break
@@ -290,13 +293,24 @@ class Qwen:
 
         check(answer) -> list of problems; if not empty, they are sent back once per turn for a correction.
         Returns (answer or None, thinking texts)."""
-        thoughts, calls, submit_only, told = [], 0, False, False
+        thoughts, calls, submit_only, told, nudged, bad, last_problem = [], 0, False, False, False, 0, ""
+        self.last_failure = None
         inlined = inline_refs(schema.model_json_schema())
         for turn in range(max_turns):
+            left = max_turns - turn
+            if left <= 3:
+                submit_only = True  # last turns: only the answer
+            if turn >= 2 * max_turns // 3 and not nudged:
+                messages.append({"role": "user", "content": f"{left} turns left. Finish now: call {submit_name}"
+                                 + (f" and fix: {cut(last_problem, ERROR_CHARS)}" if last_problem else "") + "."})
+                nudged = True
             offered = tools if (calls < max_calls and not submit_only) else \
                 [t for t in tools if t["function"]["name"] == submit_name]
+            turn_kw = dict(kw)
+            if bad:  # a new seed after a malformed tool call, so the model does not repeat it
+                turn_kw["seed"] = (kw.get("seed") or 0) + 100 * bad
             try:
-                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}", **kw)
+                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}", **turn_kw)
             except ContextFull:
                 # compress everything but the last two tool results, offer only the submit tool, retry once
                 self.compress(messages, keep=2, chars=SHORT_CHARS // 2)
@@ -304,7 +318,17 @@ class Qwen:
                 messages.append({"role": "user", "content": f"The context is full. Call {submit_name} now with "
                                  "what you have measured."})
                 offered = [t for t in tools if t["function"]["name"] == submit_name]
-                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}_retry", **kw)
+                msg = self.chat(model, messages, think=think, tools=offered, tag=f"{tag}#{turn}_retry", **turn_kw)
+            except OllamaError as e:
+                # Ollama answers 500 when it cannot parse the model's tool call (e.g. "invalid character ':' after
+                # array element"); ask again with a new seed instead of ending the session
+                if "HTTP 5" not in str(e) or bad >= 3:
+                    raise
+                bad += 1
+                messages.append({"role": "user", "content": "Your last tool call could not be parsed (invalid JSON in "
+                                 "its arguments). Call the tool again with valid JSON arguments."})
+                self.record({"tag": tag, "malformed_tool_call": str(e)[:300], "count": bad})
+                continue
             # prompt_eval_count leaves out a prefix reused from Ollama's cache, so also estimate from the text
             used = max(msg.get("prompt_eval_count") or 0, estimate_tokens(messages)) / self.num_ctx
             if used > COMPRESS:
@@ -332,6 +356,7 @@ class Qwen:
                     answer, problem = self._validate(schema, inlined, data, check, tag)
                     if answer is not None:
                         return answer, thoughts
+                    last_problem = problem
                     messages.append({"role": "user", "content": f"Not accepted: {cut(problem, ERROR_CHARS)}. "
                                      f"Call {submit_name}."})
                 else:
@@ -349,6 +374,7 @@ class Qwen:
                     answer, problem = self._validate(schema, inlined, args, check, tag)
                     if answer is not None:
                         return answer, thoughts
+                    last_problem = problem
                     result = {"accepted": False, "problems": cut(problem, ERROR_CHARS)}
                 elif calls >= max_calls or submit_only:
                     result = {"error": f"no more probes; call {submit_name} now"}
@@ -361,6 +387,9 @@ class Qwen:
                     if calls == max_calls:
                         result = {**result, "budget": f"last probe; call {submit_name} next"}
                 messages.append({"role": "tool", "tool_name": name, "content": tool_text(result, TOOL_CHARS)})
+        self.last_failure = (f"no accepted {submit_name} after {max_turns} turns ({calls} probe calls)"
+                             + (f"; last problem: {cut(last_problem, 300)}" if last_problem else "; it never submitted"))
+        self.record({"tag": tag, "failure": self.last_failure})
         return None, thoughts
 
     @staticmethod

@@ -104,6 +104,11 @@ what was learned from the side-by-side images and the code checks (`--no-qwen` s
   1500 characters (the full result stays in `probes.json` under its M id); above 70 % of the context older results
   are shortened, above 85 % only the submit tool is offered; on a context overflow the history is compressed and
   the turn retried once. Ollama's error text is printed when a request is rejected.
+- The theorist must give rival hypotheses only for the `--max-events` (default 6) most reliable events (verified
+  first, then by confidence); the others are listed as not analysed. A malformed tool call (Ollama HTTP 500) is
+  asked again with a new seed; retries never reuse the failing seed. With a third of the turns left the model is told
+  to submit (with the open problems), in the last three turns only the submit tool is offered, and a session without
+  an answer reports why (turns used, probe calls, last problem).
 - Event points at the image center (a common default instead of a located feature) are counted in the report.
 
 ## Probes (`probes.py`)
