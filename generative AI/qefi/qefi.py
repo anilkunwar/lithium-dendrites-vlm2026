@@ -20,30 +20,70 @@ def save_json(path, obj):
     Path(path).write_text(json.dumps(obj, indent=2, allow_nan=False) + '\n')
 
 
-def discover(root):
+def discover(root, target_source='npy'):
     cases = {}
-    for directory in sorted(Path(root).iterdir()):
+    root = Path(root)
+    if not root.is_dir():
+        raise ValueError(f'Data directory does not exist: {root}')
+    for directory in sorted(root.iterdir()):
         if not directory.is_dir() or not (directory / 'params.json').exists():
             continue
         frames = []
-        for path in (directory / 'npy_files').glob('*.npy'):
-            try:
-                time = float(path.stem)
-                if math.isfinite(time):
+        if target_source == 'jpg':
+            candidates = (directory / 'image_files' / 'eta').glob('eta_t*.jpg')
+            for path in candidates:
+                try:
+                    time = float(path.stem[len('eta_t'):])
+                except ValueError:
+                    continue
+                concentration = directory / 'image_files' / 'c' / ('c_t' + path.name[len('eta_t'):])
+                if math.isfinite(time) and concentration.is_file():
                     frames.append((time, str(path.resolve())))
-            except ValueError:
-                continue
+        else:
+            for path in (directory / 'npy_files').glob('*.npy'):
+                try:
+                    time = float(path.stem)
+                    if math.isfinite(time):
+                        frames.append((time, str(path.resolve())))
+                except ValueError:
+                    continue
         if frames:
             frames.sort()
             if len({t for t, _ in frames}) != len(frames):
                 raise ValueError(f'duplicate times in {directory}')
             cases[directory.name] = {'frames': frames, 'params': json.loads((directory / 'params.json').read_text())}
     if not cases:
-        raise ValueError('No cases with params.json and npy_files/<time>.npy were found')
+        pattern = ('image_files/eta/eta_t*.jpg and matching image_files/c/c_t*.jpg'
+                   if target_source == 'jpg' else 'npy_files/<time>.npy')
+        raise ValueError(f'No cases with params.json and {pattern} were found under {root}')
     return cases
 
 
+_JET_LUT = None
+
+def decode_jet(path, size=256):
+    """Approximate normalized jet value; JPEG colors are not absolute field values."""
+    global _JET_LUT
+    if _JET_LUT is None:
+        import matplotlib.cm as cm
+        from scipy.spatial import cKDTree
+        colors = cm.get_cmap('jet')(np.linspace(0, 1, 1024))[:, :3] * 255
+        q = (np.arange(64) + .5) * 4
+        grid = np.stack(np.meshgrid(q, q, q, indexing='ij'), axis=-1).reshape(-1, 3)
+        _, indices = cKDTree(colors).query(grid)
+        _JET_LUT = (indices / 1023).astype(np.float32)
+    with Image.open(path) as im:
+        rgb = np.asarray(im.convert('RGB').resize((size, size), Image.BILINEAR), dtype=np.int32)
+    quant = rgb * 64 // 256
+    indices = (quant[..., 0] * 64 + quant[..., 1]) * 64 + quant[..., 2]
+    return _JET_LUT[indices][::-1].copy()
+
+
 def load_frame(path):
+    path = Path(path)
+    if path.suffix.lower() == '.jpg':
+        cpath = path.parent.parent / 'c' / ('c_t' + path.name[len('eta_t'):])
+        return np.stack((decode_jet(path), decode_jet(cpath)), axis=-1)
     a = np.load(path, allow_pickle=False)
     if a.ndim != 3 or a.shape[-1] < 2 or not np.isfinite(a[..., :2]).all():
         raise ValueError(f'{path}: expected finite (H,W,C>=2) array with channels eta,c')
@@ -94,7 +134,9 @@ def example(cases, name, i, config):
         for j in range(i-h+1, i+1):
             time = case['frames'][j][0]
             # Converter names images with six decimal places.
-            image_path = Path(case['frames'][j][1]).parent.parent / 'image_files' / 'eta' / f'eta_t{time:.6f}.jpg'
+            frame_path = Path(case['frames'][j][1])
+            image_path = (frame_path if frame_path.suffix.lower() == '.jpg' else
+                          frame_path.parent.parent / 'image_files' / 'eta' / f'eta_t{time:.6f}.jpg')
             if not image_path.is_file():
                 raise FileNotFoundError(f'No paired morphology JPG for {name} time {time}: {image_path}')
             with Image.open(image_path) as im:
@@ -170,7 +212,22 @@ def train(args):
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     if args.steps < 2 or args.history < 1 or args.epochs < 1 or args.batch_size < 1 or args.size < 0:
         raise ValueError('steps >= 2, history >= 1, epochs >= 1, batch size >= 1 and size >= 0 are required')
-    cases = discover(args.data)
+    target_source = args.target_source
+    if target_source == 'auto':
+        target_source = 'npy'
+        try:
+            cases = discover(args.data, 'npy')
+        except ValueError as exc:
+            if args.input_source != 'jpg' or not str(exc).startswith('No cases with'):
+                raise
+            target_source = 'jpg'
+            cases = discover(args.data, 'jpg')
+    else:
+        cases = discover(args.data, target_source)
+    if target_source == 'jpg':
+        if args.input_source != 'jpg':
+            raise ValueError('JPG-only data requires --input-source jpg')
+        print('WARNING: JPG targets are decoded per-frame relative jet values, not absolute concentrations.', flush=True)
     split = split_cases(cases, args.groups, args.seed)
     train_items = items(cases, split['train'], args.history)
     val_items = items(cases, split['val'], args.history)
@@ -188,7 +245,7 @@ def train(args):
     pstd = ps.std(0); pstd[pstd < 1e-8] = 1
     config = {'history': args.history, 'params': names, 'pmean': ps.mean(0).tolist(), 'pstd': pstd.tolist(),
               'tmean': float(times.mean()), 'tstd': max(float(times.std()), 1e-8), 'cmean': cm, 'cstd': cs,
-              'input_source': args.input_source, 'size': args.size, 'steps': args.steps, 'width': args.width, 'seed': args.seed,
+              'input_source': args.input_source, 'target_source': target_source, 'size': args.size, 'steps': args.steps, 'width': args.width, 'seed': args.seed,
               'data_root': str(Path(args.data).resolve()), 'split': split}
     out = Path(args.output); out.mkdir(parents=True, exist_ok=True)
     save_json(out/'config.json', config)
@@ -232,7 +289,9 @@ def evaluate(args):
         raise ValueError('At least 2 samples are needed for interval evaluation')
     dev = device_of(args.device); model, config = load_model(args.checkpoint, dev)
     torch.manual_seed(args.seed)
-    cases = discover(args.data or config['data_root'])
+    cases = discover(args.data or config['data_root'], config.get('target_source', 'npy'))
+    if config.get('target_source') == 'jpg':
+        print('WARNING: Metrics are for per-frame relative jet values, not absolute concentration.', flush=True)
     names = config['split'][args.split]
     missing = set(names) - set(cases)
     if missing:
@@ -258,7 +317,7 @@ def evaluate(args):
                'width_90': float((hi-lo)[mask].mean())}
         rows.append(row)
         caseout = out/n; caseout.mkdir(exist_ok=True)
-        np.savez_compressed(caseout/f'{i:05d}.npz', eta=eta, truth=truth, samples=generated, mean=mean, lower=lo, upper=hi, time=row['time'])
+        np.savez_compressed(caseout/f'{i:05d}.npz', eta=eta, truth=truth, samples=generated, mean=mean, lower=lo, upper=hi, time=row['time'], target_source=config.get('target_source', 'npy'))
         print(json.dumps(row), flush=True)
     if not rows:
         raise ValueError('No frames with electrolyte pixels were evaluated')
@@ -277,13 +336,15 @@ def plot(args):
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     with np.load(args.result, allow_pickle=False) as data:
-        fields = [('Morphology eta', data['eta']), ('True concentration', data['truth']),
+        relative = 'target_source' in data and str(data['target_source']) == 'jpg'
+        reference = 'Decoded relative c' if relative else 'True concentration'
+        fields = [('Morphology eta', data['eta']), (reference, data['truth']),
                   ('Generated mean', data['mean']), ('90% interval width', data['upper']-data['lower'])]
         vmin = min(float(data['truth'].min()), float(data['mean'].min()))
         vmax = max(float(data['truth'].max()), float(data['mean'].max()))
         fig, axes = plt.subplots(1, 4, figsize=(16, 4), constrained_layout=True)
         for ax, (title, field) in zip(axes, fields):
-            kw = {'vmin': vmin, 'vmax': vmax} if title in ('True concentration', 'Generated mean') else {}
+            kw = {'vmin': vmin, 'vmax': vmax} if title in (reference, 'Generated mean') else {}
             im = ax.imshow(field, origin='lower', cmap='viridis', **kw)
             ax.set_title(title); ax.set_xlabel('grid x'); ax.set_ylabel('grid y')
             fig.colorbar(im, ax=ax, shrink=.75)
@@ -334,6 +395,7 @@ def main():
     t = sub.add_parser('train'); t.add_argument('--data', required=True); t.add_argument('--output', required=True)
     t.add_argument('--groups', help='JSON map of case name to independent experiment family')
     t.add_argument('--params', default='', help='comma-separated known numeric parameter names; default: none')
+    t.add_argument('--target-source', choices=['auto', 'npy', 'jpg'], default='auto', help='auto uses npy if found, otherwise paired JPGs; jpg yields relative values only')
     t.add_argument('--input-source', choices=['npy', 'jpg'], default='npy', help='morphology source; concentration labels still require paired npy')
     t.add_argument('--history', type=int, default=1); t.add_argument('--size', type=int, default=64, help='resize grid; 0 retains original dimensions')
     t.add_argument('--steps', type=int, default=100); t.add_argument('--width', type=int, default=48)
