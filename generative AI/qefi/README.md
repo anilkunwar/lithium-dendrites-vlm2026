@@ -1,0 +1,61 @@
+# Q-EFI: morphology-conditioned concentration generation
+
+A research prototype for sampling possible concentration fields given phase-field morphology. Its conditional DDPM accepts numerical eta or paired eta JPGs as input; absolute numerical concentration fields are required as labels. A separate optional Qwen/Ollama command proposes regions to inspect from morphology. Qwen's output is not integrated into generation or used as scientific evidence.
+
+## Data and assumptions
+
+Input layout matches the existing Exodus converter:
+
+```
+data/<case>/params.json
+data/<case>/npy_files/<time>.npy
+```
+
+Each array must have shape `(H,W,C)` with eta in channel 0 and absolute concentration in channel 1, as in the converter's default variable order. Row 0 is ymin; column 0 is xmin. Check the original conversion settings and units yourself; altered variable orders are not auto-detected. Only finite arrays are accepted. Frames are sampled independently during training, except `--history` provides the preceding eta frames. The model also sees the current numeric time. Parameter values are included **only** when explicitly requested with `--params`; use only values available in the intended application. Boundary conditions are not encoded automatically.
+
+Cases are assigned to training, validation and test splits before normalization. At least three independent groups are required. If cases share seeds, initial conditions or a counterfactual family, provide `--groups groups.json`: a JSON object mapping *every* case name to its family ID. All members of a family stay in one split. Without this file each case is treated as independent, which may leak related cases across splits. Split membership and train-only normalization are stored in the checkpoint and config.json. Changing a dataset after training invalidates this guarantee.
+
+## Install
+
+Python 3 with NumPy, PyTorch, Pillow and Matplotlib. Install PyTorch using the build appropriate for your machine, then `pip install numpy matplotlib pillow`. Qwen additionally requires a running Ollama server and an installed vision-capable model.
+
+## JPG morphology input
+
+To train with the converter's morphology images, add `--input-source jpg` to `train`. Each numerical frame must have the paired file `data/<case>/image_files/eta/eta_t<time to 6 decimals>.jpg`, as produced by `step0_make_dataset_from_exodus.py`. Images are read as RGB, resized to the numerical grid and flipped vertically to align with the arrays. This assumes the image covers the same domain without margins. Check alignment for your data. The RGB image is used directly, not decoded as absolute eta: converter JPG colors are scaled separately per frame and JPEG compression changes values. The evaluation mask and concentration truth still come from `.npy`.
+
+Training and evaluation require paired numerical arrays: JPG concentration colors cannot recover the absolute concentrations because each frame is independently color-scaled. `qwen --frame` also accepts a JPG, JPEG or PNG directly and does not require a paired `.npy`. A checkpoint records its input source; a model trained with numeric eta cannot be switched to JPG at evaluation without retraining. The current generator has no JPG-only inference command.
+
+## Train and evaluate
+
+Run from the repository root:
+
+```bash
+python 'generative AI/qefi/qefi.py' train \
+  --data vision-language-model/data --output 'generative AI/qefi/runs/example' \
+  --groups groups.json --params POT_LEFT --history 3 --size 64 --epochs 30
+
+python 'generative AI/qefi/qefi.py' evaluate \
+  --checkpoint 'generative AI/qefi/runs/example/best.pt' \
+  --output 'generative AI/qefi/runs/example/test' --split test --samples 50
+
+python 'generative AI/qefi/qefi.py' plot \
+  --result 'generative AI/qefi/runs/example/test/CASE/00002.npz' --output comparison.png
+```
+
+`--groups` and `--params` may be omitted if cases truly are independent and no parameters are assumed known. Use `--history 1` for the single-frame experiment. The comparison uses the same split seed and group mapping across runs. `--size 0` retains the native size; frames in a batch must then have identical shapes. CPU execution can be slow; `--device cuda` requests a GPU. Training selects the checkpoint using fixed-noise validation diffusion loss, not test metrics. `--help` lists all options.
+
+Evaluation produces per-frame `.npz` files and `metrics.json`, with MAE, RMSE, empirical 90% interval coverage and interval width over pixels with eta < 0.5. The summary averages within cases first, then across cases. Coverage compares held-out simulated fields with model sample quantiles; it does not itself establish calibration. Sampling error may be large with few samples. The eta mask is an operational convention; check the phase convention for your dataset.
+
+## Optional Qwen interpretation
+
+```bash
+python 'generative AI/qefi/qefi.py' qwen \
+  --frame vision-language-model/data/CASE/npy_files/TIME.npy \
+  --model YOUR_OLLAMA_VISION_MODEL --output qwen_response.txt
+```
+
+Only an eta image and the question are sent to the configured Ollama endpoint (`--url`, default localhost); the hidden c/pot channels are not sent. The result is raw, unvalidated model text. The suggested coordinates and claims require human/numerical checks. Avoid sending sensitive inputs to a remote endpoint without authorization.
+
+## Scope and limitations
+
+This is a minimal feasibility implementation, **not** a validated scientific model. It implements conditional field generation, grouped splitting, evaluation, plots and an optional standalone Qwen prompt. It does not yet implement deterministic/nearest-neighbor baselines, Qwen tool calls, automatic coordinate verification, measurement selection or conditioning on sparse measurements, PDE/boundary residuals, confidence calibration, experimental-domain adaptation, or inference from a real microscopy image. It also does not generate potential. Sampling is unconditional on sparse concentration measurements. Mean-field errors alone cannot demonstrate physical correctness; Qwen descriptions and DDPM diversity do not establish causal mechanisms or calibrated uncertainty. Do not treat generated fields as measured experimental data.
