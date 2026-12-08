@@ -25,21 +25,29 @@ To train with the converter's morphology images, add `--input-source jpg` to `tr
 
 With JPG-only cases, provide both eta and c images at the same times. The default `--target-source auto` selects numeric labels if available; otherwise with `--input-source jpg` it selects JPG labels. Use `--target-source jpg` to choose JPG labels explicitly. A jet lookup decodes c colors into approximate **per-frame relative values**, not absolute concentration. Independent color scaling and JPEG compression prevent recovery of absolute values or reliable comparisons of their magnitude across frames. The eta >= 0.5 mask is similarly approximate and can be invalid if eta does not span the assumed range. Input images must be unannotated jet plots of the same domain, without color bars or margins. The model learns relative image patterns only; this mode cannot establish absolute depletion. `qwen --frame` also accepts a JPG, JPEG or PNG directly and does not require a paired `.npy`. A checkpoint records its input source; a model trained with numeric eta cannot be switched to JPG at evaluation without retraining. The current generator evaluates paired eta/c JPG cases; it does not yet have a standalone eta-only inference command.
 
+## Noise schedule and baseline
+
+New runs use a cosine DDPM schedule; with 100 steps, terminal alpha-bar is approximately 2.4e-7, so the final training distribution is close to the standard-normal sampling start. For JPG targets, each denoising step clips the predicted clean relative field to [0,1] before calculating the reverse mean. This range constraint is an assumption about decoded jet values, not evidence that the generated field is physically correct. Numeric targets are not clipped.
+
+The training checkpoint contains a mean-field baseline constructed from training cases only: average frames within each case, then average the case means. Evaluation reports `baseline_mae` and `baseline_rmse` on the same frames and eta mask as the generated mean. This baseline does not provide predictive intervals. Compare the model with it before claiming an improvement.
+
+Old checkpoints are still evaluated using their original linear schedule, with a warning; the new schedule requires retraining. A new run refuses to overwrite an existing run. JPG values and intervals remain relative to each frame's color scale, and clipping does not make them absolute or calibrated.
+
 ## Train and evaluate
 
 Run from the repository root:
 
 ```bash
 python 'generative AI/qefi/qefi.py' train \
-  --data vision-language-model/data --output 'generative AI/qefi/runs/example' \
+  --data vision-language-model/data --output 'generative AI/qefi/runs/cosine' \
   --groups groups.json --params POT_LEFT --history 3 --size 64 --epochs 30
 
 python 'generative AI/qefi/qefi.py' evaluate \
-  --checkpoint 'generative AI/qefi/runs/example/best.pt' \
-  --output 'generative AI/qefi/runs/example/test' --split test --samples 50
+  --checkpoint 'generative AI/qefi/runs/cosine/best.pt' \
+  --output 'generative AI/qefi/runs/cosine/test' --split test --samples 50
 
 python 'generative AI/qefi/qefi.py' plot \
-  --result 'generative AI/qefi/runs/example/test/CASE/00002.npz' --output comparison.png
+  --result 'generative AI/qefi/runs/cosine/test/CASE/00002.npz' --output comparison.png
 ```
 
 `--groups` and `--params` may be omitted if cases truly are independent and no parameters are assumed known. Use `--history 1` for the single-frame experiment. The comparison uses the same split seed and group mapping across runs. `--size 0` retains the native size; frames in a batch must then have identical shapes. CPU execution can be slow; `--device cuda` requests a GPU. Training selects the checkpoint using fixed-noise validation diffusion loss, not test metrics. `--help` lists all options.

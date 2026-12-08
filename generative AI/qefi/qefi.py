@@ -172,14 +172,22 @@ class Denoiser(nn.Module):
         return self.net(torch.cat((x, cond, tm), dim=1))
 
 
-def schedule(steps, device):
-    beta = torch.linspace(1e-4, .02, steps, device=device)
+def schedule(steps, device, name='cosine'):
+    if name == 'linear_legacy':
+        beta = torch.linspace(1e-4, .02, steps, device=device)
+    elif name == 'cosine':
+        t = torch.linspace(0, 1, steps + 1, dtype=torch.float64, device=device)
+        abar = torch.cos((t + .008) / 1.008 * math.pi / 2).square()
+        abar = abar / abar[0]
+        beta = (1 - abar[1:] / abar[:-1]).clamp(0, .999).float()
+    else:
+        raise ValueError(f'Unknown noise schedule: {name}')
     alpha = 1-beta
     return beta, alpha, torch.cumprod(alpha, 0)
 
 
-def loss_for(model, cond, target, steps, device):
-    _, _, abar = schedule(steps, device)
+def loss_for(model, cond, target, steps, device, schedule_name):
+    _, _, abar = schedule(steps, device, schedule_name)
     t = torch.randint(0, steps, (len(target),), device=device)
     noise = torch.randn_like(target)
     a = abar[t, None, None, None]
@@ -188,14 +196,19 @@ def loss_for(model, cond, target, steps, device):
 
 
 @torch.no_grad()
-def sample(model, cond, count, steps, device):
-    beta, alpha, abar = schedule(steps, device)
+def sample(model, cond, count, steps, device, schedule_name, x0_bounds=None):
+    beta, alpha, abar = schedule(steps, device, schedule_name)
     cond = cond[None].to(device).repeat(count, 1, 1, 1)
     x = torch.randn((count, 1, *cond.shape[-2:]), device=device)
     for t in reversed(range(steps)):
         ts = torch.full((count,), t/(steps-1), device=device)
         eps = model(x, cond, ts)
-        mean = (x - beta[t]/torch.sqrt(1-abar[t])*eps)/torch.sqrt(alpha[t])
+        if x0_bounds is None:
+            mean = (x - beta[t]/torch.sqrt(1-abar[t])*eps)/torch.sqrt(alpha[t])
+        else:
+            x0 = ((x - torch.sqrt(1-abar[t])*eps) / torch.sqrt(abar[t])).clamp(*x0_bounds)
+            prev = abar[t-1] if t else torch.ones((), device=device)
+            mean = (beta[t]*torch.sqrt(prev)*x0 + (1-prev)*torch.sqrt(alpha[t])*x) / (1-abar[t])
         if t:
             variance = beta[t]*(1-abar[t-1])/(1-abar[t])
             x = mean + variance.sqrt()*torch.randn_like(x)
@@ -212,6 +225,9 @@ def train(args):
     torch.manual_seed(args.seed); np.random.seed(args.seed); random.seed(args.seed)
     if args.steps < 2 or args.history < 1 or args.epochs < 1 or args.batch_size < 1 or args.size < 0:
         raise ValueError('steps >= 2, history >= 1, epochs >= 1, batch size >= 1 and size >= 0 are required')
+    out = Path(args.output)
+    if any((out / name).exists() for name in ('best.pt', 'config.json', 'history.json')):
+        raise FileExistsError(f'Output {out} contains a training run; choose a new --output directory')
     target_source = args.target_source
     if target_source == 'auto':
         target_source = 'npy'
@@ -238,17 +254,29 @@ def train(args):
     times = np.array([cases[n]['frames'][i][0] for n, i in train_items])
     # Streaming moments avoid retaining every training frame in memory.
     count = 0; total = 0.; sumsq = 0.
+    case_sums = {}; case_counts = {}
     for n, i in train_items:
         c = load_frame(cases[n]['frames'][i][1])[..., 1].astype(np.float64)
         count += c.size; total += c.sum(); sumsq += np.square(c).sum()
+        frame = torch.from_numpy(c)[None, None]
+        if args.size:
+            frame = F.interpolate(frame, size=(args.size, args.size), mode='bilinear', align_corners=False)
+        arr = frame[0, 0].numpy()
+        if case_sums and arr.shape != next(iter(case_sums.values())).shape:
+            raise ValueError('Training fields must have the same size for the mean-field baseline; use --size')
+        case_sums[n] = case_sums.get(n, np.zeros_like(arr)) + arr
+        case_counts[n] = case_counts.get(n, 0) + 1
     cm = float(total/count); cs = max(float(np.sqrt(max(sumsq/count-cm*cm, 0))), 1e-8)
+    baseline = np.mean([case_sums[n] / case_counts[n] for n in case_sums], axis=0).astype(np.float32)
     pstd = ps.std(0); pstd[pstd < 1e-8] = 1
     config = {'history': args.history, 'params': names, 'pmean': ps.mean(0).tolist(), 'pstd': pstd.tolist(),
               'tmean': float(times.mean()), 'tstd': max(float(times.std()), 1e-8), 'cmean': cm, 'cstd': cs,
-              'input_source': args.input_source, 'target_source': target_source, 'size': args.size, 'steps': args.steps, 'width': args.width, 'seed': args.seed,
+              'input_source': args.input_source, 'target_source': target_source, 'schedule': 'cosine', 'clip_relative_x0': target_source == 'jpg', 'size': args.size, 'steps': args.steps, 'width': args.width, 'seed': args.seed,
               'data_root': str(Path(args.data).resolve()), 'split': split}
-    out = Path(args.output); out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     save_json(out/'config.json', config)
+    _, _, abar = schedule(args.steps, torch.device('cpu'), config['schedule'])
+    print(f"Noise schedule: {config['schedule']}, final alpha_bar={abar[-1].item():.3g}", flush=True)
     dev = device_of(args.device)
     model = Denoiser(args.history * (3 if args.input_source == 'jpg' else 1) + len(names) + 1, args.width).to(dev)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -258,7 +286,7 @@ def train(args):
         for start in range(0, len(train_items), args.batch_size):
             batch = [example(cases, n, i, config) for n, i in train_items[start:start+args.batch_size]]
             cond, target = (torch.stack(xs).to(dev) for xs in zip(*batch))
-            opt.zero_grad(); loss = loss_for(model, cond, target, args.steps, dev)
+            opt.zero_grad(); loss = loss_for(model, cond, target, args.steps, dev, config['schedule'])
             loss.backward(); opt.step(); losses.append(loss.item())
         model.eval(); vals = []
         # Fixed validation noise makes validation losses comparable between epochs.
@@ -266,12 +294,12 @@ def train(args):
         with torch.no_grad():
             for n, i in val_items:
                 cond, target = example(cases, n, i, config)
-                vals.append(loss_for(model, cond[None].to(dev), target[None].to(dev), args.steps, dev).item())
+                vals.append(loss_for(model, cond[None].to(dev), target[None].to(dev), args.steps, dev, config['schedule']).item())
         row = {'epoch': epoch+1, 'train_loss': float(np.mean(losses)), 'val_loss': float(np.mean(vals))}
         log.append(row); save_json(out/'history.json', log)
         print(json.dumps(row), flush=True)
         if row['val_loss'] < best:
-            best = row['val_loss']; torch.save({'model': model.state_dict(), 'config': config}, out/'best.pt')
+            best = row['val_loss']; torch.save({'model': model.state_dict(), 'config': config, 'baseline_mean': torch.from_numpy(baseline)}, out/'best.pt')
         torch.manual_seed(args.seed + epoch + 1)
     print(f'Best checkpoint: {out / "best.pt"}')
 
@@ -281,13 +309,18 @@ def load_model(path, device):
     config = checkpoint['config']
     model = Denoiser(config['history'] * (3 if config.get('input_source', 'npy') == 'jpg' else 1) + len(config['params']) + 1, config['width']).to(device)
     model.load_state_dict(checkpoint['model']); model.eval()
-    return model, config
+    return model, config, checkpoint.get('baseline_mean')
 
 
 def evaluate(args):
     if args.samples < 2:
         raise ValueError('At least 2 samples are needed for interval evaluation')
-    dev = device_of(args.device); model, config = load_model(args.checkpoint, dev)
+    dev = device_of(args.device); model, config, baseline = load_model(args.checkpoint, dev)
+    schedule_name = config.get('schedule', 'linear_legacy')
+    if schedule_name == 'linear_legacy':
+        print('WARNING: Legacy checkpoint uses the original linear schedule; retrain with the cosine schedule.', flush=True)
+    if baseline is not None:
+        baseline = baseline.cpu().numpy()
     torch.manual_seed(args.seed)
     cases = discover(args.data or config['data_root'], config.get('target_source', 'npy'))
     if config.get('target_source') == 'jpg':
@@ -300,7 +333,10 @@ def evaluate(args):
     rows = []
     for n, i in items(cases, names, config['history']):
         cond, target = example(cases, n, i, config)
-        generated = sample(model, cond, args.samples, config['steps'], dev)*config['cstd']+config['cmean']
+        bounds = None
+        if config.get('clip_relative_x0', False):
+            bounds = ((0-config['cmean'])/config['cstd'], (1-config['cmean'])/config['cstd'])
+        generated = sample(model, cond, args.samples, config['steps'], dev, schedule_name, bounds)*config['cstd']+config['cmean']
         truth = target[0].numpy()*config['cstd']+config['cmean']
         eta = torch.from_numpy(load_frame(cases[n]['frames'][i][1])[..., 0])[None, None]
         if config['size']:
@@ -315,6 +351,11 @@ def evaluate(args):
                'rmse': float(np.sqrt(np.square(mean-truth)[mask].mean())),
                'coverage_90': float(((truth >= lo) & (truth <= hi))[mask].mean()),
                'width_90': float((hi-lo)[mask].mean())}
+        if baseline is not None:
+            if baseline.shape != truth.shape:
+                raise ValueError('Training mean field and evaluation shapes differ')
+            row['baseline_mae'] = float(np.abs(baseline-truth)[mask].mean())
+            row['baseline_rmse'] = float(np.sqrt(np.square(baseline-truth)[mask].mean()))
         rows.append(row)
         caseout = out/n; caseout.mkdir(exist_ok=True)
         np.savez_compressed(caseout/f'{i:05d}.npz', eta=eta, truth=truth, samples=generated, mean=mean, lower=lo, upper=hi, time=row['time'], target_source=config.get('target_source', 'npy'))
@@ -322,11 +363,14 @@ def evaluate(args):
     if not rows:
         raise ValueError('No frames with electrolyte pixels were evaluated')
     # Case-balanced summaries avoid treating highly sampled cases as independent cases.
+    metric_names = ['mae', 'rmse', 'coverage_90', 'width_90']
+    if baseline is not None:
+        metric_names += ['baseline_mae', 'baseline_rmse']
     bycase = {}
     for n in sorted({r['case'] for r in rows}):
         rr = [r for r in rows if r['case'] == n]
-        bycase[n] = {k: float(np.mean([r[k] for r in rr])) for k in ('mae','rmse','coverage_90','width_90')}
-    summary = {k: float(np.mean([r[k] for r in bycase.values()])) for k in ('mae','rmse','coverage_90','width_90')}
+        bycase[n] = {k: float(np.mean([r[k] for r in rr])) for k in metric_names}
+    summary = {k: float(np.mean([r[k] for r in bycase.values()])) for k in metric_names}
     save_json(out/'metrics.json', {'split': args.split, 'samples': args.samples, 'per_frame': rows, 'per_case': bycase, 'case_balanced_mean': summary})
     print('Case-balanced mean:', json.dumps(summary))
 
@@ -396,7 +440,7 @@ def main():
     t.add_argument('--groups', help='JSON map of case name to independent experiment family')
     t.add_argument('--params', default='', help='comma-separated known numeric parameter names; default: none')
     t.add_argument('--target-source', choices=['auto', 'npy', 'jpg'], default='auto', help='auto uses npy if found, otherwise paired JPGs; jpg yields relative values only')
-    t.add_argument('--input-source', choices=['npy', 'jpg'], default='npy', help='morphology source; concentration labels still require paired npy')
+    t.add_argument('--input-source', choices=['npy', 'jpg'], default='npy', help='morphology source; targets may be paired npy or JPG')
     t.add_argument('--history', type=int, default=1); t.add_argument('--size', type=int, default=64, help='resize grid; 0 retains original dimensions')
     t.add_argument('--steps', type=int, default=100); t.add_argument('--width', type=int, default=48)
     t.add_argument('--epochs', type=int, default=30); t.add_argument('--batch-size', type=int, default=4)
