@@ -79,3 +79,17 @@ python vision-language-model/deposition_mechanisms/study.py analyze \
 Select `--start` and `--end` from actual output times and the early linear-looking regime; the example window is not a physics-derived choice. The tool interpolates the first eta=0.5 crossing from the left in each row, projects the resulting front onto the known cosine mode, and fits `log(|A|)` against time. It stops on multiple crossings, a missing interface, sign change or very small amplitude instead of silently assigning a growth rate. The output includes `growth.json` (rate in 1/ms and diagnostics), `front.csv`, and `growth.png`. At least three distinct frames in the selected window are required. The fitted slope is descriptive and is **not** proof of an eigenmode or a theoretical growth rate. Interpolation, mesh, finite-amplitude effects, startup transients and fitting-window choices can change it.
 
 For a meaningful study compare multiple wavelengths and paired physical settings with fixed unrelated parameters; repeat at different mesh/interface width, perturbation amplitude, timestep and fit windows. Check mass balance and early transients. The present workflow does not automatically perform those convergence studies, fit uncertainty, calculate tip/valley concentration, flux or reaction rates, implement Sand's law, derive a dispersion relation, use Qwen, or establish that a predicted trend applies to real lithium deposition. Sand-time formulas for galvanostatic conditions should not be directly compared with these potentiostatic simulations.
+
+## Audit data for a forward diffusion surrogate
+
+Before using `../param_diffusion` as a forward surrogate, inventory the JPGs and parameter schemas without loading all images into RAM:
+
+```bash
+python vision-language-model/deposition_mechanisms/audit_surrogate_data.py \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/forward_audit.json
+```
+
+The report includes cases with exactly matched eta/c/pot timestamps, parameter schemas and numeric ranges, time coverage and a lower-bound estimate of the float32 image storage in the existing eager-loading training pipeline. The actual peak RAM and GPU memory may be much larger. `--variables eta` estimates an eta-only run. The audit cannot detect related experiment families, validate physical results, reconcile rounded input values, or check JPG color-scale fidelity. Results on one case cannot test generalization to new parameters.
+
+For the end-to-end train/validation/retraining/test/parameter-scan workflow, see [WORKFLOW_zh.md](WORKFLOW_zh.md).
