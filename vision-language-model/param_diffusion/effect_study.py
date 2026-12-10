@@ -73,6 +73,8 @@ def parse_args(argv=None):
     p.add_argument("--template", default=DEFAULT_TEMPLATE)
     p.add_argument("--params", nargs="*", help="parameters to study (default: all independent ones)")
     p.add_argument("--parts", nargs="*", default=list(ALL_PARTS), choices=ALL_PARTS)
+    p.add_argument("--data-roles", nargs="+", choices=["train", "val", "test", "unseen"], default=["train", "val"],
+                   help="case roles included in the observed-data comparison (default: train val)")
     p.add_argument("--base-case", help="base values from this case (default: training medians)")
     p.add_argument("--set", action="append", default=[], metavar="NAME=VALUE", help="override a base value")
     p.add_argument("--t-eval", type=float, help="time of the analysis (default: 25th percentile of the training "
@@ -298,6 +300,9 @@ class Study:
     def data(self):
         rows = []
         for name, d in self.dirs.items():
+            role = next((role for role in ("train", "val", "test") if name in self.sur.split.get(role, {})), "unseen")
+            if role not in self.a.data_roles:
+                continue
             _, times = frame_times(d, ["eta"])
             if not len(times) or times.max() < self.t_eval:
                 continue
@@ -308,7 +313,7 @@ class Study:
             rows.append({"case": name, "time": t, **{n: p[n] for n in self.names}, **{k: m[k] for k in METRICS},
                          "p_nonuniform": float(m["class"] in ("transitional", "dendritic")),
                          "p_dendritic": float(m["class"] == "dendritic"),
-                         "role": "val" if name in self.sur.split.get("val", {}) else "train"})
+                         "role": role})
         print(f"data: {len(rows)} MOOSE cases reach t = {self.t_eval:g}", flush=True)
         return {"rows": rows}
 
