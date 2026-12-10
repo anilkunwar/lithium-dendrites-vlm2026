@@ -2,6 +2,26 @@
 
 This independent first-stage workflow investigates whether a small, prescribed interface perturbation grows or decays in the repository's existing MOOSE model. It writes one controlled input at a time, exports numeric fields from a completed Exodus simulation and fits the specified spatial mode. It does **not** run a simulation automatically, establish causal mechanisms, calculate a theoretical dispersion relation, or validate the model against experiments.
 
+## Start here: analyze existing JPG simulations
+
+You do **not** need to run new simulations or have `.npy` files. This command uses existing `data/<case>/params.json` and `image_files/{eta,c,pot}/*_t<time>.jpg`, reusing the repository's `pf_reasoner` JPG decoder and geometry utilities:
+
+```bash
+python vision-language-model/deposition_mechanisms/analyze_existing.py \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/existing_analysis
+```
+
+The script selects the midpoint of the common time range, then uses at most one frame per case within 10% of the common overlap. It skips and logs missing fields, missing timepoints and invalid geometry. For a meaningful common observation time, explicitly set `--time TIME_MS --tolerance TOLERANCE_MS`; skipped/censored cases may be systematically different. Run a small quick check with `--limit 20`. It uses a 200 x 200 µm domain unless `--domain-um X Y` is supplied. Inspect actual frame times and geometric assumptions before comparing results.
+
+Outputs: `summary.json` (sample counts, matched tip/valley comparisons, exploratory case-level Spearman correlations and bootstrap intervals), `cases.csv` (one row per analyzed case with actual time and parameters), and `skipped.json`. Tip/valley comparisons are medians within each case; the concentration difference and potential-gradient ratio are compared only **within each same frame**. Gradient ratios with a nearly zero denominator and sample points outside electrolyte or near the boundary are excluded. Results are geometric/relative proxies, not absolute concentration, electric field, current, PDE component decomposition, or proof of a mechanism. The gradient-ratio denominator cutoff is a numerical threshold on the JPG-normalized field and results may be unstable near it. Results involving tip/valley pairs are conditional on finding usable tips and valleys and can have selection bias. `amplitude_change_um` is measured from the first available frame to the chosen frame; a field measured at that chosen frame is contemporaneous, not a prospective prediction. Randomized inputs and derived coupled parameters make associations noncausal; bootstrap intervals assume independent cases.
+
+Optional: append `--qwen-model YOUR_INSTALLED_OLLAMA_MODEL` to request Chinese hypotheses based on the numeric summary, saving `qwen_unverified.md`. This call sends text only, not the JPGs, and its response is unverified. Ollama must be running; numeric output is saved even if the request fails. The exploratory correlations and proposed mechanisms require independent validation and theory matched to this potentiostatic model; the script does not claim to verify any theory.
+
+For sensitivity repeat in new output directories with e.g. `--ahead-um 3` or `--ahead-um 8`, and `--prominence-um 2` or `--prominence-um 5`; inspect coverage and skipped cases as well as estimates. Existing failed or numerically unphysical runs should be filtered before analysis: this script does not verify simulation logs or mass balance.
+
+## Optional future controlled study
+
 ## Physical scope
 
 The existing template contains an eta interface, concentration, potential, Butler–Volmer reaction, ion diffusion/migration, and interface-energy terms. `Noise` scales a frozen random field in the reaction rate; it is not an explicit chemical SEI model. Inputs use the template's fixed 200 × 200 µm mesh (1 µm spacing), potentiostatic boundaries, normalized concentration, and ms time units. `sigma` and interface width determine kappa and W. The script replaces the initial interface with
