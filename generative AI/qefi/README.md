@@ -67,3 +67,19 @@ Only an eta image and the question are sent to the configured Ollama endpoint (`
 ## Scope and limitations
 
 This is a minimal feasibility implementation, **not** a validated scientific model. It implements conditional field generation, grouped splitting, evaluation, plots and an optional standalone Qwen prompt. It does not yet implement deterministic/nearest-neighbor baselines, Qwen tool calls, automatic coordinate verification, measurement selection or conditioning on sparse measurements, PDE/boundary residuals, confidence calibration, experimental-domain adaptation, or inference from a real microscopy image. It also does not generate potential. Sampling is unconditional on sparse concentration measurements. Mean-field errors alone cannot demonstrate physical correctness; Qwen descriptions and DDPM diversity do not establish causal mechanisms or calibrated uncertainty. Do not treat generated fields as measured experimental data.
+
+## Local tip and far-field analysis
+
+Analyze saved evaluation results without retraining or regenerating samples:
+
+```bash
+python 'generative AI/qefi/analyze_local.py' \
+  --results 'generative AI/qefi/runs/jpg_cosine/test' \
+  --output 'generative AI/qefi/runs/jpg_cosine/local_analysis'
+```
+
+This produces `summary.json` (equal weight per case after averaging eligible frames), `frames.csv`, `tips.csv`, and `skipped.json`. It identifies the deposit connected to the left edge, tracks the rightmost occupied pixel in each row, smooths that front and detects peaks by prominence. Frames lacking an attached deposit in any row are skipped. A detected peak is a geometric candidate, not an independently validated physical dendrite. Rows 0 and H-1 cannot be detected as peaks, detached islands are ignored, and front tracking assumes deposition grows from the left.
+
+The tip region is the union of boxes within ±3 rows and 1–6 columns ahead of each detected tip, restricted to eta < 0.5. The far region is the eta < 0.5 area at least 10 columns ahead of its own row's front. Regions may overlap, and distances are pixels on the saved evaluation grid, not micrometres. Metrics use the generated **mean** and include MAE, signed bias (generated minus reference), RMSE, interval coverage and width. For each tip, `tips.csv` also gives the positions and difference in values of the maximum reference and generated pixels within the same box, and the error at the reference maximum. These maxima may be unstable in flat fields; they are not automatically physical concentration peaks. No-tip frames contribute to far-field statistics but not tip statistics. `eligible_cases` can therefore differ between regions; compare matched cases if needed.
+
+Adjust `--prominence`, `--min-spacing`, `--smooth`, `--tip-radius`, `--tip-ahead` and `--far-distance` for sensitivity checks (`--help`). JPG eta masks and relative c have the limitations above, including per-frame scaling. The uncalibrated interval is taken from the saved model samples. High/low labels and MAE are relative image values, not absolute concentration or proof of a physical mechanism.
