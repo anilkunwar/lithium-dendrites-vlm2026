@@ -82,13 +82,32 @@ def analyze_case(case, i, ahead, prominence):
     return row,None
 
 
+def time_survey(cases, start, end, tolerance):
+    """Count actual case coverage over candidate physical times; no future frame interpolation."""
+    times = np.linspace(start + .1*(end-start), end - .1*(end-start), 21)
+    results = []
+    for t in times:
+        matched = complete = 0
+        for case in cases:
+            i = int(np.argmin(np.abs(case.times-t)))
+            if abs(float(case.times[i])-t) <= tolerance:
+                matched += 1
+                key = round(float(case.times[i]), 6)
+                if key in case.jpg.get('c', {}) and key in case.jpg.get('pot', {}):
+                    complete += 1
+        results.append({'target_time_ms': float(t), 'eta_frame_matches': matched,
+                        'paired_eta_c_pot_matches': complete})
+    return results
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data',required=True);p.add_argument('--output',required=True)
-    p.add_argument('--time',type=float,help='common time in ms; default midpoint of overlap of all cases')
+    p.add_argument('--time',type=float,help='common physical time in ms; default picks a high-coverage noninitial time')
     p.add_argument('--tolerance',type=float,help='max absolute time difference in ms; default 10%% of common overlap')
     p.add_argument('--cases',nargs='+',help='optional exact case folder names')
     p.add_argument('--limit',type=int,help='limit number of cases for a quick check')
+    p.add_argument('--survey-only',action='store_true',help='report time coverage without decoding or analyzing images')
     p.add_argument('--size',type=int,default=128);p.add_argument('--ahead-um',type=float,default=5)
     p.add_argument('--prominence-um',type=float,default=3);p.add_argument('--bootstrap',type=int,default=500)
     p.add_argument('--seed',type=int,default=0);p.add_argument('--domain-um',type=float,nargs=2,default=(200.,200.))
@@ -111,13 +130,27 @@ def main():
         except (ValueError,OSError) as exc: skipped.append({'case':d.name,'reason':str(exc)})
     if not cases: p.error('No cases with eta JPGs and params.json found')
     start=max(float(c.times[0]) for c in cases); end=min(float(c.times[-1]) for c in cases)
-    if a.time is None:
-        if end<=start: p.error('No common time range across all cases; specify --time and --tolerance')
-        target=(start+end)/2
-    else: target=a.time
+    if end<=start and (a.time is None or a.tolerance is None):
+        p.error('No common time range across all cases; specify --time and --tolerance')
     tolerance=a.tolerance if a.tolerance is not None else (end-start)*.1
-    if tolerance<0: p.error('No common time interval; provide explicit --tolerance')
+    survey = time_survey(cases, start, end, tolerance) if end > start else []
+    if a.time is None:
+        # Prefer the highest paired-image coverage, then the candidate nearest the midpoint.
+        choice=max(survey,key=lambda v:(v['paired_eta_c_pot_matches'], -abs(v['target_time_ms']-(start+end)/2)))
+        target=choice['target_time_ms']
+        selection='maximum paired-image coverage among 21 times between 10% and 90% of the shared span'
+    else:
+        target=a.time; selection='user specified'
+    if survey:
+        print('Time coverage survey (target ms, eta/c/pot matched):',flush=True)
+        for entry in survey:
+            print(f"  {entry['target_time_ms']:.3f}: {entry['paired_eta_c_pot_matches']}/{len(cases)}",flush=True)
     print(f'Target time {target:g} ms, tolerance {tolerance:g} ms; {len(cases)} cases discovered',flush=True)
+    print('Automatic selection prioritizes data coverage, not scientific representativeness; inspect actual times and repeat at other times.',flush=True)
+    if a.survey_only:
+        out.mkdir(parents=True,exist_ok=True)
+        (out/'time_survey.json').write_text(json.dumps({'shared_start_ms':start,'shared_end_ms':end,'tolerance_ms':tolerance,'chosen_time_ms':target,'selection':selection,'candidates':survey},indent=2)+'\n')
+        print(f'Time survey saved in {out}'); return
     rows=[]
     for j,c in enumerate(cases):
         i=int(np.argmin(np.abs(c.times-target)))
@@ -141,7 +174,7 @@ def main():
     valid=[r for r in rows if r['n_tip_valley_pairs']]
     cvals=[r['tip_minus_valley_c_relative'] for r in valid]
     evals=[r['tip_valley_potential_gradient_ratio'] for r in valid]
-    summary={'target_time_ms':target,'time_tolerance_ms':tolerance,'discovered_cases':len(cases),'analyzed_cases':len(rows),
+    summary={'target_time_ms':target,'time_tolerance_ms':tolerance,'time_selection':selection,'time_survey':survey,'discovered_cases':len(cases),'analyzed_cases':len(rows),
              'skipped_cases':len(skipped),'cases_with_valid_tip_valley':len(valid),
              'tip_minus_valley_c_relative_median':float(np.median(cvals)) if cvals else None,
              'tip_valley_potential_gradient_ratio_median':float(np.median(evals)) if evals else None,
