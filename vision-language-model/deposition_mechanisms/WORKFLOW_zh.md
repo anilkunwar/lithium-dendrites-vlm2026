@@ -95,3 +95,37 @@ python vision-language-model/deposition_mechanisms/inspect_forward_results.py \
 读取已保存的测试结果、原始 eta JPG、参数扫描和训练/验证案例；不训练、不生成图像。`summary.json` 按参考 JPG 的 uniform/transitional/dendritic 标签统计测试误差，先在每案例内平均再对案例等权，列出每组帧数和案例数；一个案例的不同时刻可能属于不同组。分类依赖当前颜色解码、阈值和图像分辨率，应作敏感性检查。
 
 `effect_scan_voltage` 给出已计算的电位扫描数值。`voltage_candidate_pairs.csv` 在训练和验证案例中寻找电位不同、其他可用独立参数接近且实际时间相近的已有模拟对，给出前沿和起伏差值；默认每个其他参数的标准化差距 ≤0.1、电位差 ≥范围的 0.2，时间差 ≤扫描时间的 5%。可用 `--max-other-range`、`--min-voltage-range` 和 `--time-tolerance-ms` 调整。它默认最多输出 200 对，案例可以重复，不能将对数当成独立样本数。没有足够配对时如实返回 0；参数匹配只覆盖可用的 `Noise`、`sigma`、`width_elements`，派生的 `L1o` 和噪声种子等仍会变化，因而不是严格受控对照，不能证明因果关系。报告中的观察值未使用测试案例；测试分组结果是描述模型泛化的最终测试，应避免用其反复调参。
+
+## 6. 仅在验证集比较改进方案
+
+`--validation-only` 会在训练和验证后停止，既不计算测试指标，也不运行参数扫描。例如，将默认形貌损失权重由 0.2 提高到 0.4 作为**待检验的候选**（不保证改善）：
+
+```bash
+python vision-language-model/deposition_mechanisms/forward_workflow.py \
+  --data vision-language-model/data \
+  --run vision-language-model/deposition_mechanisms/runs/forward_morph04 \
+  --validation-only --train-args='--morph-weight 0.4'
+```
+
+使用与基线相同的数据、随机种子、图像大小、验证样本数和时间采样设置。比较两个模型实际需要使用的验证轮次（示例都是 round_1；候选若续训需要改成 round_2）：
+
+```bash
+python vision-language-model/deposition_mechanisms/compare_validation.py \
+  --baseline vision-language-model/deposition_mechanisms/runs/forward_v1/workflow/round_1/validation \
+  --candidate vision-language-model/deposition_mechanisms/runs/forward_morph04/workflow/round_1/validation \
+  --output vision-language-model/deposition_mechanisms/runs/validation_comparison
+```
+
+它要求验证案例、时间和参考类别完全一致；以案例等权，按参考类别比较前沿位置误差、幅值误差和类别准确率，并给出案例级 bootstrap 区间。相同案例的不同时刻可属于不同类别。多次基于验证集选择模型会产生乐观偏差；模型最终确定后需使用新的、按实验家族独立划分的测试集。当前优化流程不会自动创建新测试集。
+
+电位匹配检查可以不读取测试评估结果：
+
+```bash
+python vision-language-model/deposition_mechanisms/inspect_forward_results.py \
+  --run vision-language-model/deposition_mechanisms/runs/forward_v1 \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/forward_v1/voltage_100ms \
+  --voltage-only --time-tolerance-ms 100
+```
+
+更新后的时间条件同时要求两个案例分别距原扫描目标时间不超过 100 ms，且彼此时间差不超过 100 ms；因此有可能没有符合条件的案例对。`summary.json` 的统计使用全部匹配对，CSV 只输出最接近的前 200 对；同一案例可重复出现，这些对不是独立样本。与旧版只限制两个案例彼此时间差的结果不可直接等同。

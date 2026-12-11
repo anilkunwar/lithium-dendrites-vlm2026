@@ -29,10 +29,13 @@ def main():
     p.add_argument('--min-voltage-range',type=float,default=.2,help='minimum voltage separation, fraction of observed training range')
     p.add_argument('--time-tolerance-ms',type=float,help='max difference in selected MOOSE times (default 5%% of t_eval)')
     p.add_argument('--max-pairs',type=int,default=200)
+    p.add_argument('--voltage-only',action='store_true',help='skip test-set stratification entirely')
     a=p.parse_args();root=Path(a.run);data=Path(a.data);out=Path(a.output)
     if out.exists() and any(out.iterdir()):p.error('output directory is not empty')
     if not 0<=a.max_other_range<=1 or not 0<a.min_voltage_range<=1 or a.max_pairs<1 or (a.time_tolerance_ms is not None and a.time_tolerance_ms<0):p.error('invalid pair controls')
-    with (root/'workflow'/'test'/'per_sample.csv').open() as f: samples=list(csv.DictReader(f))
+    if a.voltage_only: samples=[]
+    else:
+        with (root/'workflow'/'test'/'per_sample.csv').open() as f: samples=list(csv.DictReader(f))
     cfg=json.loads((root/'config.json').read_text());split=json.loads((root/'split.json').read_text())
     result=json.loads((root/'workflow'/'parameter_effects'/'results.json').read_text())
     effect=json.loads((root/'workflow'/'parameter_effects'/'summary.json').read_text())
@@ -92,6 +95,7 @@ def main():
                 b=params.get(right['case'],{})
                 if 'POT_LEFT' not in a1 or 'POT_LEFT' not in b or any(k not in a1 or k not in b for k in ranges):continue
                 if abs(a1['POT_LEFT']-b['POT_LEFT']) < a.min_voltage_range*vr or abs(left['time']-right['time'])>tol:continue
+                if nominal is not None and (abs(left['time']-nominal)>tol or abs(right['time']-nominal)>tol):continue
                 gaps={k:abs(a1[k]-b[k])/r for k,r in ranges.items()}
                 if max(gaps.values())>a.max_other_range:continue
                 low,high=(left,right) if a1['POT_LEFT']<b['POT_LEFT'] else (right,left)
@@ -105,15 +109,24 @@ def main():
                               'nonuniform_difference':low['p_nonuniform']-high['p_nonuniform'],
                               **{f'{k}_normalized_gap':v for k,v in gaps.items()}})
     pairs.sort(key=lambda r:(r['max_other_normalized_gap'],abs(r['time_more_negative_ms']-r['time_less_negative_ms'])))
-    total_pairs=len(pairs); pairs=pairs[:a.max_pairs]
+    total_pairs=len(pairs)
+    pair_summary = {}
+    if pairs:
+        for key in ('front_mean_difference', 'amplitude_difference', 'nonuniform_difference'):
+            vals = np.array([row[key] for row in pairs])
+            pair_summary[key] = {'median': float(np.median(vals)), 'fraction_positive': float(np.mean(vals > 0)),
+                                 'fraction_zero': float(np.mean(vals == 0))}
+    unique_cases = len({r[k] for r in pairs for k in ('more_negative_case', 'less_negative_case')})
+    pairs=pairs[:a.max_pairs]
     scan=result.get('oat',{}).get('POT_LEFT')
     report={'test_frames_analyzed':len(frame_rows),'test_cases':len({r['case'] for r in frame_rows}),'missing_reference_frames':len(skipped),
             'test_by_reference_class':groups,'effect_scan_voltage':scan,
             'existing_voltage_pairs':{'candidate_cases':len(observed),'total_matching_pairs':total_pairs,'pairs_written':len(pairs),
+                'distinct_cases_in_all_pairs':unique_cases,'all_pairs_descriptive':pair_summary,
                 'other_parameters_checked':sorted(ranges),'missing_parameter_names':[k for k in independent if k not in ranges],
                 'max_other_normalized_gap':a.max_other_range,'min_voltage_range_fraction':a.min_voltage_range,'time_tolerance_ms':tol,
                 'derived_parameters_not_independently_controlled':['L1o','kappa','W'],
-                'note':'Exploratory non-independent pairs; matching does not establish causal effects. No test cases were used.'},
+                'note':'Each case and pair must be within time tolerance of the target and each other; overlapping non-independent pairs do not establish causal effects. No test cases were used.'},
             'limitations':['Class from separately decoded reference eta JPG; thresholds and per-frame scaling affect categories.',
                 'Cases may appear in multiple morphology groups; case-balanced averages use only eligible frames.',
                 'Voltage pair matching does not account for random field seeds, all possible confounders or causal identification.',

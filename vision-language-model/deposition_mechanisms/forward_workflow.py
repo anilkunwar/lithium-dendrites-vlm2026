@@ -47,6 +47,7 @@ def main():
     p.add_argument('--test-max-front-error',type=float,default=.05,help='predeclared maximum mean test front error, fraction of width')
     p.add_argument('--test-min-eta-iou',type=float,default=.7,help='predeclared minimum mean test eta IoU')
     p.add_argument('--effect-params',nargs='+',default=['POT_LEFT','Noise','sigma','width_elements'],help='independent parameters considered for OAT scans')
+    p.add_argument('--validation-only',action='store_true',help='stop after validation; do not touch the test split or run parameter scans')
     p.add_argument('--t-eval',type=float,help='effect-study time in ms; default training-case 25th percentile duration')
     p.add_argument('--train-args',default='',help='advanced train.py arguments; do not override workflow-controlled arguments')
     p.add_argument('--qwen-model',help='optional Ollama model for effect interpretation')
@@ -108,6 +109,12 @@ def main():
         save(root/'workflow_final.json',{'status':'validation_not_passed','last':last,
             'next':'Inspect validation; automatic extra training exhausted. Use a new run to change settings; do not tune on test data.'})
         print('Validation did not pass. Test and parameter studies were not run; see workflow_final.json.')
+        return
+    if a.validation_only:
+        save(root/'workflow_final.json',{'status':'validation_passed_validation_only','round':passed,
+            'validation':str(root/'workflow'/f'round_{passed}'/'validation'/'summary.json'),
+            'next':'Compare competing models on validation; use a new independent test set once after model selection.'})
+        print('Validation passed. Validation-only mode: no test evaluation or parameter scan.')
         return
     test=root/'workflow'/'test'
     if not (test/'summary.json').exists():
