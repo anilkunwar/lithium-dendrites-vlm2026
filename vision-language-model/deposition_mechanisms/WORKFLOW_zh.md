@@ -82,3 +82,16 @@ cat vision-language-model/deposition_mechanisms/runs/forward_v1/workflow_final.j
 ## 4. 可选 Qwen 解释
 
 在**首次运行**时增加 `--qwen-model YOUR_OLLAMA_MODEL`，流程在参数影响研究环节调用现有 Qwen 接口生成辅助解释，需本地 Ollama 可用。Qwen 的文本只是待检验假设，不决定通过或实际物理因果。训练和数值评价不需要 Qwen。首次运行参数与断点恢复参数必须一致。
+
+## 5. 已完成工作流后的形貌分组和电位匹配检查
+
+```bash
+python vision-language-model/deposition_mechanisms/inspect_forward_results.py \
+  --run vision-language-model/deposition_mechanisms/runs/forward_v1 \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/forward_v1/diagnostics
+```
+
+读取已保存的测试结果、原始 eta JPG、参数扫描和训练/验证案例；不训练、不生成图像。`summary.json` 按参考 JPG 的 uniform/transitional/dendritic 标签统计测试误差，先在每案例内平均再对案例等权，列出每组帧数和案例数；一个案例的不同时刻可能属于不同组。分类依赖当前颜色解码、阈值和图像分辨率，应作敏感性检查。
+
+`effect_scan_voltage` 给出已计算的电位扫描数值。`voltage_candidate_pairs.csv` 在训练和验证案例中寻找电位不同、其他可用独立参数接近且实际时间相近的已有模拟对，给出前沿和起伏差值；默认每个其他参数的标准化差距 ≤0.1、电位差 ≥范围的 0.2，时间差 ≤扫描时间的 5%。可用 `--max-other-range`、`--min-voltage-range` 和 `--time-tolerance-ms` 调整。它默认最多输出 200 对，案例可以重复，不能将对数当成独立样本数。没有足够配对时如实返回 0；参数匹配只覆盖可用的 `Noise`、`sigma`、`width_elements`，派生的 `L1o` 和噪声种子等仍会变化，因而不是严格受控对照，不能证明因果关系。报告中的观察值未使用测试案例；测试分组结果是描述模型泛化的最终测试，应避免用其反复调参。
