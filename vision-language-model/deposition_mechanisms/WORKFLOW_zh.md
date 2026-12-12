@@ -129,3 +129,26 @@ python vision-language-model/deposition_mechanisms/inspect_forward_results.py \
 ```
 
 更新后的时间条件同时要求两个案例分别距原扫描目标时间不超过 100 ms，且彼此时间差不超过 100 ms；因此有可能没有符合条件的案例对。`summary.json` 的统计使用全部匹配对，CSV 只输出最接近的前 200 对；同一案例可重复出现，这些对不是独立样本。与旧版只限制两个案例彼此时间差的结果不可直接等同。
+
+## 7. 同等训练预算的形貌权重对照
+
+如果 `forward_morph04` 在第 2 轮结束（默认 20000 + 20000 步），要比较默认权重 0.2，使用同样的两阶段训练预算，并强制至少完成两轮（不会触碰测试集）：
+
+```bash
+python vision-language-model/deposition_mechanisms/forward_workflow.py \
+  --data vision-language-model/data \
+  --run vision-language-model/deposition_mechanisms/runs/forward_morph02_40k \
+  --min-rounds 2 --max-rounds 2 --validation-only \
+  --train-args='--morph-weight 0.2'
+```
+
+然后用验证集比较，先确认两次训练使用相同数据、种子、`--steps`、`--extra-steps`、大小和验证设置：
+
+```bash
+python vision-language-model/deposition_mechanisms/compare_validation.py \
+  --baseline vision-language-model/deposition_mechanisms/runs/forward_morph02_40k/workflow/round_2/validation \
+  --candidate vision-language-model/deposition_mechanisms/runs/forward_morph04/workflow/round_2/validation \
+  --output vision-language-model/deposition_mechanisms/runs/morph_weight_matched_comparison
+```
+
+工作流根据验证分数保存 best_model，完成相同训练预算不保证两次选中的 checkpoint 都是最后一步；这项比较考察同等预算下的验证集选模结果。仅单个随机种子也不能分离全部训练随机性。若第 2 轮未通过初筛，仍可使用其验证报告与同一验证集对比，但不能宣称通过筛选。真正的最终评估需要新的、按实验家族独立划分的测试数据。

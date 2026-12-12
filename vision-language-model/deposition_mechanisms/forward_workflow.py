@@ -40,7 +40,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--data',required=True);p.add_argument('--run',required=True)
     p.add_argument('--steps',type=int,default=20000);p.add_argument('--extra-steps',type=int,default=20000)
-    p.add_argument('--max-rounds',type=int,default=2);p.add_argument('--size',type=int,default=64)
+    p.add_argument('--max-rounds',type=int,default=2);p.add_argument('--min-rounds',type=int,default=1,help='minimum number of train/validation rounds before stopping on pass')
+    p.add_argument('--size',type=int,default=64)
     p.add_argument('--batch-size',type=int,default=8);p.add_argument('--seed',type=int,default=0)
     p.add_argument('--samples',type=int,default=16,help='samples per validation condition')
     p.add_argument('--max-times',type=int,default=8);p.add_argument('--test-samples',type=int,default=4)
@@ -55,6 +56,7 @@ def main():
     a=p.parse_args()
     if min(a.steps,a.extra_steps,a.max_rounds,a.size,a.batch_size,a.samples,a.max_times,a.test_samples)<1: p.error('steps, sizes, rounds and samples must be positive')
     if not 0 <= a.test_min_eta_iou <= 1 or a.test_max_front_error < 0: p.error('invalid test thresholds')
+    if not 1 <= a.min_rounds <= a.max_rounds: p.error('--min-rounds must be between 1 and --max-rounds')
     if a.size % 8: p.error('--size must be divisible by 8 for the default model')
     controlled={'--data','--output','--steps','--variables','--size','--batch-size','--seed','--resume','--val-cases','--test-cases','--cases','--val-frac','--test-frac','--eta-channel','--no-eta-channel'}
     extra=shlex.split(a.train_args)
@@ -63,7 +65,9 @@ def main():
     expected={k:v for k,v in vars(a).items() if k not in ('allow_memory_risk','run','data')}
     expected.update(data=str(data),run=str(root))
     if settings.exists():
-        if json.loads(settings.read_text())!=expected: p.error('workflow settings differ from existing run; use original arguments or a new --run')
+        saved=json.loads(settings.read_text())
+        saved.setdefault('min_rounds',1)  # Runs created before --min-rounds keep the original behavior.
+        if saved!=expected: p.error('workflow settings differ from existing run; use original arguments or a new --run')
     elif root.exists() and any(root.iterdir()): p.error('run directory is not empty; use a new --run')
     root.mkdir(parents=True,exist_ok=True)
     if not settings.exists(): save(settings,expected)
@@ -103,6 +107,8 @@ def main():
         print(f"Round {n}: {'PASS' if not failures else 'NOT PASSED'}",flush=True)
         if failures:
             for reason in failures: print(' ',reason,flush=True)
+        elif n < a.min_rounds:
+            print(f'Continuing to required minimum of {a.min_rounds} rounds for a matched training budget.',flush=True)
         else:
             passed=n;break
     if passed is None:
