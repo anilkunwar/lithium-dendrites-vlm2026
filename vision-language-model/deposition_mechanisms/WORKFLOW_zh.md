@@ -152,3 +152,30 @@ python vision-language-model/deposition_mechanisms/compare_validation.py \
 ```
 
 工作流根据验证分数保存 best_model，完成相同训练预算不保证两次选中的 checkpoint 都是最后一步；这项比较考察同等预算下的验证集选模结果。仅单个随机种子也不能分离全部训练随机性。若第 2 轮未通过初筛，仍可使用其验证报告与同一验证集对比，但不能宣称通过筛选。真正的最终评估需要新的、按实验家族独立划分的测试数据。
+
+## 8. 选定权重后的电位探索和过渡形貌检查
+
+以下仅使用训练/验证案例和既有模型，保留测试集。首先研究在训练范围内改变 `POT_LEFT` 对生成形貌的影响（其他独立参数设为训练中位数；派生参数依项目生成器重算）：
+
+```bash
+python vision-language-model/param_diffusion/effect_study.py \
+  --run vision-language-model/deposition_mechanisms/runs/forward_morph02_40k \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/forward_morph02_40k/voltage_study \
+  --params POT_LEFT --parts oat data --data-roles train val \
+  --samples 16 --steps 50
+```
+
+先确认输出目录是新目录；该脚本会覆盖同名结果。结果包括 `report.md`、`summary.json`、`results.json` 和相关图。默认时间为训练案例末时刻的第 25 百分位，不保证所有案例都有对应时刻；检查报告中的终止比例及实际选帧。单基准 OAT 不能证明在其他参数条件下趋势一致；通过 `--base-case TRAIN_CASE`、不同基准和时间重新检验。`surrogate_resolved` 只是该程序的经验性判据，不是统计显著性或物理验证。正负电位方向和参数派生关系按实际输入文件检查。
+
+然后分析同一模型验证集的过渡帧如何被分类（验证结果一般在 round_2；实际以 workflow_final.json 为准）：
+
+```bash
+python vision-language-model/deposition_mechanisms/inspect_transition.py \
+  --validation vision-language-model/deposition_mechanisms/runs/forward_morph02_40k/workflow/round_2/validation \
+  --output vision-language-model/deposition_mechanisms/runs/forward_morph02_40k/transition_diagnostics
+```
+
+`summary.json` 与 `transitional_frames.csv` 描述过渡类被预测为 uniform、transitional、dendritic 的次数，以及各组的前沿和起伏幅度误差。逐帧计数不是独立案例数，不直接说明误分类原因。每个案例可贡献多帧；类别是阈值规则，且 JPG eta 的每帧色标可能变化。
+
+可在电位扫描命令中添加 `--qwen --qwen-model YOUR_MODEL --lang Chinese`，让本地 Ollama 根据数值汇总起草假设；此环节传给 Qwen 的是文本摘要，而不是图像，不应声称进行了 VLM 图像推理。草稿不证明机制。要获得真实实验/模拟依据，仍需匹配电位之外的参数、时间、随机种子和派生 mobility，并结合适用理论或新的受控模拟。
