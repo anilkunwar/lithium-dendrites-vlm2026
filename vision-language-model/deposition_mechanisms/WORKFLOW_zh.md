@@ -179,3 +179,16 @@ python vision-language-model/deposition_mechanisms/inspect_transition.py \
 `summary.json` 与 `transitional_frames.csv` 描述过渡类被预测为 uniform、transitional、dendritic 的次数，以及各组的前沿和起伏幅度误差。逐帧计数不是独立案例数，不直接说明误分类原因。每个案例可贡献多帧；类别是阈值规则，且 JPG eta 的每帧色标可能变化。
 
 可在电位扫描命令中添加 `--qwen --qwen-model YOUR_MODEL --lang Chinese`，让本地 Ollama 根据数值汇总起草假设；此环节传给 Qwen 的是文本摘要，而不是图像，不应声称进行了 VLM 图像推理。草稿不证明机制。要获得真实实验/模拟依据，仍需匹配电位之外的参数、时间、随机种子和派生 mobility，并结合适用理论或新的受控模拟。
+
+## 9. 电位趋势稳健性：多个基准和时间
+
+```bash
+python vision-language-model/deposition_mechanisms/voltage_robustness.py \
+  --run vision-language-model/deposition_mechanisms/runs/forward_morph02_40k \
+  --data vision-language-model/data \
+  --output vision-language-model/deposition_mechanisms/runs/forward_morph02_40k/voltage_robustness
+```
+
+默认从训练集选择 Noise 位于低、中、高分位的三个案例作为基准，用训练案例终止时间的第 10、第 25 百分位作为两个时间；每组在整个训练电位范围取 21 个点、每点生成 16 个样本。其余独立条件保持对应案例的值，派生参数按现有生成器联动。`plan.json` 记录具体条件，`summary.json` 汇总每组效应和已有 MOOSE 相关性，各子目录有详细报告和曲线。候选基准按 Noise 选择并不代表覆盖所有其他参数的交互；应检查实际参数。MOOSE 对照使用 train/val 在目标时间最近的已保存帧，没有自动限制时间差，必须检查 `results.json` 的实际时间和提前终止造成的选择偏差。
+
+先加 `--dry-run` 可以打印计划而不写入；`--base-cases CASE ...` 和 `--times T ...` 可指定其他训练案例和时间。输出目录须为空；失败后已完成输出保留，脚本目前不支持断点继续。21 个点为全范围均匀采样，不是只对 −0.30～−0.34 V 局部加密，也不能定义精确临界电位。模型趋势与关联、样本波动、时间外推和派生参数耦合必须分别报告，不应视作因果或理论验证。
